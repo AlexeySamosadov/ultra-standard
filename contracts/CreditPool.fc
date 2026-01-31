@@ -1,0 +1,226 @@
+;; UEP Credit Pool - Undercollateralized Lending
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::deposit = 0x80;
+const op::withdraw = 0x81;
+const op::borrow = 0x82;
+const op::repay = 0x83;
+const op::liquidate = 0x84;
+
+;; Storage: admin, token, total_deposits, total_borrowed, insurance_pool, 
+;;          loans{user_hash -> amount, due_date}, credit_registry
+(slice, slice, int, int, int, cell, slice) load_data() inline {
+    slice ds = get_data().begin_parse();
+    return (
+        ds~load_msg_addr(),   ;; admin
+        ds~load_msg_addr(),   ;; token (UEP-1)
+        ds~load_uint(120),    ;; total_deposits
+        ds~load_uint(120),    ;; total_borrowed
+        ds~load_uint(120),    ;; insurance_pool
+        ds~load_dict(),       ;; loans
+        ds~load_msg_addr()    ;; credit_registry
+    );
+}
+
+() save_data(slice admin, slice token, int deposits, int borrowed, int insurance, cell loans, slice registry) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_slice(token)
+        .store_uint(deposits, 120)
+        .store_uint(borrowed, 120)
+        .store_uint(insurance, 120)
+        .store_dict(loans)
+        .store_slice(registry)
+        .end_cell());
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; Max loan based on score (undercollateralized!)
+int max_loan_for_score(int score) inline {
+    if (score < 300) { return 0; }
+    if (score < 500) { return 10000000000; }      ;; 10 USDT
+    if (score < 700) { return 100000000000; }     ;; 100 USDT
+    if (score < 900) { return 1000000000000; }    ;; 1000 USDT
+    return 10000000000000;                         ;; 10000 USDT
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice admin, slice token, int deposits, int borrowed, int insurance, cell loans, slice registry) = load_data();
+    
+    ;; BORROW (undercollateralized based on score)
+    ;; SECURITY: Only CreditRegistry can initiate borrows with verified scores
+    if (op == op::borrow) {
+        throw_unless(400, equal_slices(sender, registry));  ;; CRITICAL: verify sender is registry
+        slice borrower = body~load_msg_addr();  ;; actual borrower from registry
+        int amount = body~load_coins();
+        int score = body~load_uint(16);  ;; now safely from CreditRegistry only
+
+        ;; Check max loan for this score
+        int max_loan = max_loan_for_score(score);
+        throw_unless(401, max_loan > 0);
+
+        ;; Check existing loan for BORROWER (not sender which is now registry)
+        int key = addr_hash(borrower);
+        (slice loan_data, int has_loan) = loans.udict_get?(256, key);
+        int existing = 0;
+        if (has_loan) {
+            existing = loan_data~load_uint(120);
+        }
+
+        throw_unless(402, existing + amount <= max_loan);
+        throw_unless(403, amount <= deposits - borrowed);
+
+        ;; 0.5% to insurance pool
+        int insurance_fee = amount / 200;
+
+        ;; Create/update loan for borrower (due in 30 days)
+        loans~udict_set_builder(256, key, begin_cell()
+            .store_uint(existing + amount, 120)
+            .store_uint(now() + 2592000, 32));  ;; 30 days
+
+        save_data(admin, token, deposits, borrowed + amount, insurance + insurance_fee, loans, registry);
+
+        ;; Send tokens to BORROWER via token master
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)  ;; route_credit
+                .store_slice(borrower).store_coins(amount - insurance_fee)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; REPAY
+    if (op == op::repay) {
+        int amount = body~load_coins();
+        int key = addr_hash(sender);
+        
+        (slice loan_data, int has_loan) = loans.udict_get?(256, key);
+        throw_unless(410, has_loan);
+        
+        int loan_amount = loan_data~load_uint(120);
+        int due_date = loan_data~load_uint(32);
+        
+        int repay_amount = min(amount, loan_amount);
+        int new_loan = loan_amount - repay_amount;
+        
+        if (new_loan == 0) {
+            loans~udict_delete?(256, key);
+            ;; Notify registry: successful repay, score +20
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(registry).store_coins(10000000)
+                .store_uint(0, 107)
+                .store_uint(0x90, 32).store_uint(0, 64)  ;; op::add_score
+                .store_slice(sender).store_uint(20, 16)
+                .end_cell(), 1);
+        } else {
+            loans~udict_set_builder(256, key, begin_cell()
+                .store_uint(new_loan, 120).store_uint(due_date, 32));
+        }
+        
+        save_data(admin, token, deposits, borrowed - repay_amount, insurance, loans, registry);
+        return ();
+    }
+    
+    ;; LIQUIDATE (anyone can call if loan overdue)
+    if (op == op::liquidate) {
+        slice borrower = body~load_msg_addr();
+        int key = addr_hash(borrower);
+        
+        (slice loan_data, int has_loan) = loans.udict_get?(256, key);
+        throw_unless(420, has_loan);
+        
+        int loan_amount = loan_data~load_uint(120);
+        int due_date = loan_data~load_uint(32);
+        
+        throw_unless(421, now() > due_date);  ;; must be overdue
+        
+        ;; Cover from insurance pool
+        int covered = min(loan_amount, insurance);
+        
+        ;; Remove loan
+        loans~udict_delete?(256, key);
+        
+        save_data(admin, token, deposits, borrowed - loan_amount, insurance - covered, loans, registry);
+        
+        ;; Notify registry: default, score -200
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(registry).store_coins(10000000)
+            .store_uint(0, 107)
+            .store_uint(0x91, 32).store_uint(0, 64)  ;; op::sub_score
+            .store_slice(borrower).store_uint(200, 16)
+            .end_cell(), 1);
+        
+        ;; Reward liquidator (5% of loan or remaining)
+        int reward = min(loan_amount / 20, insurance - covered);
+        if (reward > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token).store_coins(20000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)
+                    .store_slice(sender).store_coins(reward)
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    ;; DEPOSIT (lenders add liquidity)
+    if (op == op::deposit) {
+        int amount = body~load_coins();
+        save_data(admin, token, deposits + amount, borrowed, insurance, loans, registry);
+        return ();
+    }
+    
+    ;; WITHDRAW (lenders remove liquidity)
+    if (op == op::withdraw) {
+        int amount = body~load_coins();
+        throw_unless(430, amount <= deposits - borrowed);
+        save_data(admin, token, deposits - amount, borrowed, insurance, loans, registry);
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)
+                .store_slice(sender).store_coins(amount)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+(int, int, int) get_pool_stats() method_id {
+    (_, _, int deposits, int borrowed, int insurance, _, _) = load_data();
+    return (deposits, borrowed, insurance);
+}
+
+(int, int) get_loan(slice user) method_id {
+    (_, _, _, _, _, cell loans, _) = load_data();
+    (slice data, int found) = loans.udict_get?(256, addr_hash(user));
+    if (~ found) { return (0, 0); }
+    return (data~load_uint(120), data~load_uint(32));
+}
+
+int get_max_loan(int score) method_id {
+    return max_loan_for_score(score);
+}

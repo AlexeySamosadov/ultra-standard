@@ -1,0 +1,147 @@
+;; UEP-1 NFT Shard with Rental Support
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x1;
+const op::list_rent = 0x40;
+const op::rent = 0x41;
+const op::claim_rent = 0x42;
+const op::gasless_rent = 0x43;
+const op::internal_credit = 0x10;
+
+;; Storage: master, shard_id, nfts{id -> owner, renter, rent_until, rent_price, rent_balance}
+(slice, int, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(4), ds~load_dict());
+}
+
+() save_storage(slice master, int shard_id, cell nfts) impure inline {
+    set_data(begin_cell().store_slice(master).store_uint(shard_id, 4).store_dict(nfts).end_cell());
+}
+
+;; NFT data: owner(addr) | renter(addr) | rent_until(32) | rent_price(64) | rent_balance(120)
+(slice, slice, int, int, int) load_nft(cell nfts, int nft_id) inline {
+    (slice data, int found) = nfts.udict_get?(64, nft_id);
+    throw_unless(404, found);
+    return (data~load_msg_addr(), data~load_msg_addr(), data~load_uint(32), data~load_uint(64), data~load_uint(120));
+}
+
+cell save_nft(cell nfts, int nft_id, slice owner, slice renter, int rent_until, int rent_price, int rent_balance) inline {
+    return nfts.udict_set_builder(64, nft_id, begin_cell()
+        .store_slice(owner).store_slice(renter)
+        .store_uint(rent_until, 32).store_uint(rent_price, 64).store_uint(rent_balance, 120));
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice master, int shard_id, cell nfts) = load_storage();
+    
+    ;; TRANSFER NFT
+    if (op == op::transfer) {
+        int nft_id = body~load_uint(64);
+        slice to = body~load_msg_addr();
+        
+        (slice owner, slice renter, int rent_until, int rent_price, int rent_balance) = load_nft(nfts, nft_id);
+        throw_unless(401, equal_slices(sender, owner));
+        throw_unless(402, now() > rent_until); ;; can't transfer while rented
+        
+        ;; addr(2+8+256=267) - null addr is 2 bits
+        nfts = save_nft(nfts, nft_id, to, begin_cell().store_uint(0, 2).end_cell().begin_parse(), 0, 0, 0);
+        save_storage(master, shard_id, nfts);
+        return ();
+    }
+    
+    ;; LIST FOR RENT (owner sets price per day in tokens)
+    if (op == op::list_rent) {
+        int nft_id = body~load_uint(64);
+        int price_per_day = body~load_uint(64);
+        
+        (slice owner, slice renter, int rent_until, _, int rent_balance) = load_nft(nfts, nft_id);
+        throw_unless(401, equal_slices(sender, owner));
+        
+        nfts = save_nft(nfts, nft_id, owner, renter, rent_until, price_per_day, rent_balance);
+        save_storage(master, shard_id, nfts);
+        return ();
+    }
+    
+    ;; GASLESS RENT (from master via GasStation)
+    if (op == op::gasless_rent) {
+        throw_unless(403, equal_slices(sender, master));
+        
+        slice gas_station = body~load_msg_addr();
+        slice from = body~load_msg_addr();
+        int nft_id = body~load_uint(64);
+        int days = body~load_uint(16);
+        int fee = body~load_coins();
+        
+        (slice owner, slice renter, int rent_until, int rent_price, int rent_balance) = load_nft(nfts, nft_id);
+        throw_unless(405, rent_price > 0); ;; must be listed
+        throw_unless(406, now() > rent_until); ;; not currently rented
+        
+        int total_rent = rent_price * days;
+        
+        ;; Update NFT: set renter, add to rent_balance
+        int new_until = now() + (days * 86400);
+        nfts = save_nft(nfts, nft_id, owner, from, new_until, rent_price, rent_balance + total_rent);
+        save_storage(master, shard_id, nfts);
+        
+        ;; Credit fee to gas_station via master
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6).store_slice(master).store_coins(10000000).store_uint(0, 107)
+            .store_uint(op::internal_credit, 32).store_uint(0, 64)
+            .store_slice(gas_station).store_coins(fee)
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; CLAIM RENT (owner withdraws accumulated rent)
+    if (op == op::claim_rent) {
+        int nft_id = body~load_uint(64);
+        slice token_master = body~load_msg_addr(); ;; which UEP-1 token to receive
+        
+        (slice owner, slice renter, int rent_until, int rent_price, int rent_balance) = load_nft(nfts, nft_id);
+        throw_unless(401, equal_slices(sender, owner));
+        throw_unless(407, rent_balance > 0);
+        
+        ;; Reset balance
+        nfts = save_nft(nfts, nft_id, owner, renter, rent_until, rent_price, 0);
+        save_storage(master, shard_id, nfts);
+        
+        ;; Send tokens to owner via token master
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token_master).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(op::internal_credit, 32).store_uint(query_id, 64)
+                .store_slice(owner).store_coins(rent_balance)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+;; Get NFT info: owner, renter, rent_until, rent_price, rent_balance
+(slice, slice, int, int, int) get_nft(int nft_id) method_id {
+    (_, _, cell nfts) = load_storage();
+    return load_nft(nfts, nft_id);
+}
+
+;; Check if address can use NFT (owner or active renter)
+int can_use(int nft_id, slice addr) method_id {
+    (_, _, cell nfts) = load_storage();
+    (slice owner, slice renter, int rent_until, _, _) = load_nft(nfts, nft_id);
+    if (equal_slices(addr, owner)) { return -1; }
+    if (equal_slices(addr, renter) & (now() <= rent_until)) { return -1; }
+    return 0;
+}

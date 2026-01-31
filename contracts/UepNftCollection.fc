@@ -1,0 +1,214 @@
+;; UEP-NFT Collection with Oracle pricing
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::mint = 0x1;
+const op::report_sale = 0x70;
+const op::gasless_rent = 0x63;
+const op::deposit_collateral = 0x71;
+const op::withdraw_collateral = 0x72;
+
+;; Storage: admin, next_id, nft_code, floor_price, total_volume, sale_count, unique_buyers, collaterals
+(slice, int, cell, int, int, int, cell, cell) load_data() inline {
+    slice ds = get_data().begin_parse();
+    return (
+        ds~load_msg_addr(),   ;; admin
+        ds~load_uint(64),     ;; next_nft_id
+        ds~load_ref(),        ;; nft_item_code
+        ds~load_uint(64),     ;; floor_price
+        ds~load_uint(120),    ;; total_volume
+        ds~load_uint(32),     ;; sale_count (last 30 days)
+        ds~load_dict(),       ;; unique_buyers {buyer_hash -> last_buy_time}
+        ds~load_dict()        ;; collaterals {nft_id -> owner, loan_amount}
+    );
+}
+
+() save_data(slice admin, int next_id, cell nft_code, int floor, int volume, int sales, cell buyers, cell collaterals) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_uint(next_id, 64)
+        .store_ref(nft_code)
+        .store_uint(floor, 64)
+        .store_uint(volume, 120)
+        .store_uint(sales, 32)
+        .store_dict(buyers)
+        .store_dict(collaterals)
+        .end_cell());
+}
+
+cell make_nft_state(cell nft_code, slice collection, int index, slice owner) inline {
+    return begin_cell()
+        .store_uint(0, 2).store_dict(nft_code)
+        .store_dict(begin_cell()
+            .store_ref(begin_cell()
+                .store_slice(collection)
+                .store_slice(owner)
+                .store_slice(owner)  ;; user = owner
+                .end_cell())
+            .store_uint(index, 64)
+            .store_uint(0, 32)       ;; user_until
+            .store_uint(500, 16)     ;; score
+            .store_uint(0, 64)       ;; rent_price
+            .store_ref(begin_cell().store_uint(0, 2).end_cell())  ;; rent_token = null
+            .end_cell())
+        .store_uint(0, 1)
+        .end_cell();
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice admin, int next_id, cell nft_code, int floor, int volume, int sales, cell buyers, cell collaterals) = load_data();
+    
+    ;; MINT
+    if (op == op::mint) {
+        throw_unless(401, equal_slices(sender, admin));
+        slice to = body~load_msg_addr();
+        
+        cell state = make_nft_state(nft_code, my_address(), next_id, to);
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6)
+            .store_uint(4, 3).store_uint(0, 8).store_uint(cell_hash(state), 256)
+            .store_coins(50000000)
+            .store_uint(4 + 2 + 1, 108).store_ref(state)
+            .store_ref(begin_cell().store_uint(0, 32).store_uint(query_id, 64).end_cell())
+            .end_cell(), 1);
+        
+        save_data(admin, next_id + 1, nft_code, floor, volume, sales, buyers, collaterals);
+        return ();
+    }
+    
+    ;; REPORT SALE (from marketplace or direct)
+    ;; Updates floor price with anti-manipulation
+    if (op == op::report_sale) {
+        int price = body~load_uint(64);
+        slice buyer = body~load_msg_addr();
+        slice seller = body~load_msg_addr();
+        
+        ;; Anti-manipulation: buyer ≠ seller
+        int buyer_hash = addr_hash(buyer);
+        int seller_hash = addr_hash(seller);
+        if (buyer_hash == seller_hash) { return (); }  ;; ignore self-sales
+        
+        ;; Check if unique buyer (not bought in last 30 days)
+        (slice buyer_data, int found) = buyers.udict_get?(256, buyer_hash);
+        if (found) {
+            int last_buy = buyer_data~load_uint(32);
+            if (now() - last_buy < 2592000) { return (); }  ;; 30 days
+        }
+        
+        ;; Update unique buyers
+        buyers~udict_set_builder(256, buyer_hash, begin_cell().store_uint(now(), 32));
+        
+        ;; Update floor (simple: take min of current and new)
+        int new_floor = (floor == 0) ? price : min(floor, price);
+        
+        save_data(admin, next_id, nft_code, new_floor, volume + price, sales + 1, buyers, collaterals);
+        return ();
+    }
+    
+    ;; DEPOSIT NFT AS COLLATERAL
+    if (op == op::deposit_collateral) {
+        int nft_id = body~load_uint(64);
+        ;; NFT должна быть уже transferred в этот контракт
+        ;; Записываем collateral
+        
+        ;; Check collection is valid (min 2 sales, 2 unique buyers for testing)
+        throw_unless(410, sales >= 2);
+        
+        int unique_count = 0;
+        int key = -1;
+        do {
+            (key, _, int found) = buyers.udict_get_next?(256, key);
+            if (found) { unique_count += 1; }
+        } until (~ found);
+        throw_unless(411, unique_count >= 2);
+        
+        ;; Calculate loan: floor * 0.5 (50% LTV)
+        int loan = floor / 2;
+        throw_unless(412, loan > 0);
+        
+        ;; Store collateral
+        collaterals~udict_set_builder(64, nft_id, 
+            begin_cell().store_slice(sender).store_uint(loan, 64));
+        
+        save_data(admin, next_id, nft_code, floor, volume, sales, buyers, collaterals);
+        
+        ;; Send loan to user (in TON for simplicity, could be UEP-1)
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6).store_slice(sender).store_coins(loan).store_uint(0, 107)
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; WITHDRAW COLLATERAL (repay loan)
+    if (op == op::withdraw_collateral) {
+        int nft_id = body~load_uint(64);
+        
+        (slice coll_data, int found) = collaterals.udict_get?(64, nft_id);
+        throw_unless(420, found);
+        
+        slice coll_owner = coll_data~load_msg_addr();
+        int loan = coll_data~load_uint(64);
+        
+        throw_unless(421, equal_slices(sender, coll_owner));
+        throw_unless(422, msg_value >= loan);  ;; must repay
+        
+        ;; Remove collateral
+        collaterals~udict_delete?(64, nft_id);
+        save_data(admin, next_id, nft_code, floor, volume, sales, buyers, collaterals);
+        
+        ;; Return NFT to owner
+        ;; (simplified - in real impl NFT is transferred back)
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+int get_floor_price() method_id {
+    (_, _, _, int floor, _, _, _, _) = load_data();
+    return floor;
+}
+
+(int, int, int) get_collection_stats() method_id {
+    (_, _, _, int floor, int volume, int sales, cell buyers, _) = load_data();
+    
+    int unique_count = 0;
+    int key = -1;
+    do {
+        (key, _, int found) = buyers.udict_get_next?(256, key);
+        if (found) { unique_count += 1; }
+    } until (~ found);
+    
+    return (floor, sales, unique_count);
+}
+
+int get_max_loan() method_id {
+    (_, _, _, int floor, _, int sales, cell buyers, _) = load_data();
+    
+    if (sales < 2) { return 0; }
+    
+    int unique_count = 0;
+    int key = -1;
+    do {
+        (key, _, int found) = buyers.udict_get_next?(256, key);
+        if (found) { unique_count += 1; }
+    } until (~ found);
+    
+    if (unique_count < 2) { return 0; }
+    
+    return floor / 2;
+}

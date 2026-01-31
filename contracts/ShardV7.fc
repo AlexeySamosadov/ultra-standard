@@ -1,0 +1,450 @@
+;; UEP-1 Shard v7 - SUPERBANK with daily penalties
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x1;
+const op::internal_credit = 0x10;
+const op::deposit_extra = 0xc0;
+const op::withdraw_extra = 0xc1;
+const op::delegate_extra = 0xc2;
+const op::borrow = 0x82;
+const op::repay = 0x83;
+const op::charge_penalty = 0x85;  ;; daily penalty
+const op::open_position = 0xb0;
+const op::close_position = 0xb1;
+const op::update_price = 0xb2;
+const op::sell_debt = 0x86;      ;; put debt on auction
+const op::buy_debt = 0x87;       ;; collector buys debt
+const op::settle_debt = 0x88;    ;; collector accepts partial payment
+const op::pay_collector = 0x89;  ;; debtor pays collector
+
+const SECONDS_PER_DAY = 86400;
+const PENALTY_RATE = 100;  ;; 1% per day (100 = 1/100)
+
+int shard_of(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252;
+}
+
+int addr_key(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+(slice, int, int, int, cell, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(4), ds~load_uint(120), ds~load_uint(120), ds~load_dict(), ds~load_dict());
+}
+
+() save_storage(slice master, int shard, int pool, int borrowed, cell prices, cell users) impure inline {
+    set_data(begin_cell().store_slice(master).store_uint(shard, 4)
+        .store_uint(pool, 120).store_uint(borrowed, 120)
+        .store_dict(prices).store_dict(users).end_cell());
+}
+
+;; User: bal:120 | base:16 | extra:120 | loan:64 | due:32 | last_penalty:32 | guarantor:addr | collector:addr | pos:dict
+(int, int, int, int, int, int, slice, slice, cell) load_user(cell users, slice addr) inline {
+    (slice d, int f) = users.udict_get?(256, addr_key(addr));
+    slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+    if (~ f) { return (0, 500, 0, 0, 0, 0, null_addr, null_addr, new_dict()); }
+    return (d~load_uint(120), d~load_uint(16), d~load_uint(120), d~load_uint(64), d~load_uint(32), d~load_uint(32), d~load_msg_addr(), d~load_msg_addr(), d~load_dict());
+}
+
+cell save_user(cell users, slice addr, int bal, int base, int extra, int loan, int due, int last_pen, slice g, slice collector, cell pos) inline {
+    return users.udict_set_builder(256, addr_key(addr), begin_cell()
+        .store_uint(bal, 120).store_uint(min(max(base, 0), 1000), 16).store_uint(extra, 120)
+        .store_uint(loan, 64).store_uint(due, 32).store_uint(last_pen, 32)
+        .store_slice(g).store_slice(collector).store_dict(pos));
+}
+
+int base_loan_limit(int base) inline {
+    if (base < 300) { return 0; }
+    if (base < 500) { return 10000000000; }
+    if (base < 700) { return 100000000000; }
+    if (base < 900) { return 1000000000000; }
+    return 10000000000000;
+}
+
+int max_leverage(int base) inline {
+    if (base < 200) { return 1; }
+    if (base < 400) { return 2; }
+    if (base < 600) { return 5; }
+    if (base < 800) { return 10; }
+    return 20;
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int qid = body~load_uint(64);
+    (slice master, int shard, int pool, int borrowed, cell prices, cell users) = load_storage();
+    
+    ;; TRANSFER
+    if (op == op::transfer) {
+        int amt = body~load_coins();
+        slice to = body~load_msg_addr();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(100, bal >= amt);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        users = save_user(users, sender, bal - amt, base + 1, extra, loan, due, lp, g, col, pos);
+        if (shard_of(to) == shard) {
+            (int tb, int tbs, int te, int tl, int td, int tlp, slice tg, slice tcol, cell tp) = load_user(users, to);
+            users = save_user(users, to, tb + amt, tbs, te, tl, td, tlp, tg, tcol, tp);
+        } else {
+            send_raw_message(begin_cell().store_uint(0x10, 6).store_slice(master).store_coins(20000000)
+                .store_uint(0, 107).store_uint(op::internal_credit, 32).store_uint(qid, 64)
+                .store_slice(to).store_coins(amt).end_cell(), 1);
+        }
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; INTERNAL CREDIT
+    if (op == op::internal_credit) {
+        throw_unless(103, equal_slices(sender, master));
+        slice to = body~load_msg_addr();
+        int amt = body~load_coins();
+        (int tb, int tbs, int te, int tl, int td, int tlp, slice tg, slice tcol, cell tp) = load_user(users, to);
+        users = save_user(users, to, tb + amt, tbs, te, tl, td, tlp, tg, tcol, tp);
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; DEPOSIT EXTRA
+    if (op == op::deposit_extra) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(100, bal >= amt);
+        users = save_user(users, sender, bal - amt, base, extra + amt, loan, due, lp, g, col, pos);
+        save_storage(master, shard, pool + amt, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; WITHDRAW EXTRA
+    if (op == op::withdraw_extra) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(110, extra >= amt);
+        throw_unless(111, loan == 0);
+        users = save_user(users, sender, bal + amt, base, extra - amt, loan, due, lp, g, col, pos);
+        save_storage(master, shard, pool - amt, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; DELEGATE EXTRA (be guarantor)
+    if (op == op::delegate_extra) {
+        slice borrower = body~load_msg_addr();
+        throw_unless(102, shard_of(sender) == shard);
+        throw_unless(102, shard_of(borrower) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(120, extra > 0);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        (int bb, int bbs, int be, int bl, int bd, int blp, _, slice bcol, cell bp) = load_user(users, borrower);
+        users = save_user(users, borrower, bb, bbs, be, bl, bd, blp, sender, bcol, bp);
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; BORROW
+    if (op == op::borrow) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        
+        ;; Can't borrow if debt sold to collector
+        throw_unless(202, col.slice_bits() <= 2);
+        
+        int limit = base_loan_limit(base) + extra / 2;
+        if (g.slice_bits() > 2) {
+            (_, _, int gextra, _, _, _, _, _, _) = load_user(users, g);
+            limit += gextra / 2;
+        }
+        
+        throw_unless(200, loan + amt <= limit);
+        throw_unless(201, amt <= pool - borrowed);
+        
+        int fee = amt / 200;
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        users = save_user(users, sender, bal + amt - fee, base, extra, loan + amt, now() + 30 * SECONDS_PER_DAY, now(), g, null_addr, pos);
+        save_storage(master, shard, pool + fee, borrowed + amt, prices, users);
+        return ();
+    }
+    
+    ;; REPAY (to pool or collector)
+    if (op == op::repay) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(210, bal >= amt);
+        
+        int repay = min(amt, loan);
+        int new_base = base;
+        slice new_g = g;
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        
+        ;; If debt owned by collector, pay to collector
+        if (col.slice_bits() > 2) {
+            (int cb, int cbs, int ce, int cl, int cd, int clp, slice cg, slice ccol, cell cp) = load_user(users, col);
+            users = save_user(users, col, cb + repay, cbs, ce, cl, cd, clp, cg, ccol, cp);
+            
+            if (repay == loan) {
+                new_base = base + 30;  ;; rehabilitation bonus
+                users = save_user(users, sender, bal - repay, new_base, extra, 0, 0, 0, null_addr, null_addr, pos);
+            } else {
+                users = save_user(users, sender, bal - repay, base, extra, loan - repay, due, lp, g, col, pos);
+            }
+            save_storage(master, shard, pool, borrowed - repay, prices, users);
+            return ();
+        }
+        
+        ;; Normal repay to pool
+        if (repay == loan) {
+            new_base = base + 20;
+            if (g.slice_bits() > 2) {
+                (int gb, int gbs, int ge, int gl, int gd, int glp, slice gg, slice gcol, cell gp) = load_user(users, g);
+                users = save_user(users, g, gb, gbs + 5, ge, gl, gd, glp, gg, gcol, gp);
+            }
+            new_g = null_addr;
+        }
+        
+        users = save_user(users, sender, bal - repay, new_base, extra, loan - repay, (loan > repay) ? due : 0, lp, new_g, null_addr, pos);
+        save_storage(master, shard, pool, borrowed - repay, prices, users);
+        return ();
+    }
+    
+    ;; CHARGE PENALTY (anyone can call daily after due date)
+    ;; Takes 1% per day from borrower/guarantor extra + reduces base
+    if (op == op::charge_penalty) {
+        slice borrower = body~load_msg_addr();
+        throw_unless(102, shard_of(borrower) == shard);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        
+        (int bal, int base, int extra, int loan, int due, int last_pen, slice g, slice col, cell pos) = load_user(users, borrower);
+        throw_unless(300, loan > 0);
+        throw_unless(301, now() > due);  ;; must be overdue
+        throw_unless(303, col.slice_bits() <= 2);  ;; not sold to collector yet
+        
+        ;; Calculate days since last penalty
+        int days_since = (now() - last_pen) / SECONDS_PER_DAY;
+        throw_unless(302, days_since >= 1);  ;; at least 1 day
+        
+        ;; Penalty = 1% of loan per day
+        int daily_penalty = loan / PENALTY_RATE;
+        int total_penalty = daily_penalty * days_since;
+        
+        ;; Take from borrower extra first
+        int from_borrower = min(extra, total_penalty);
+        int remaining = total_penalty - from_borrower;
+        int borrower_base_loss = days_since * 5;  ;; -5 base per day
+        
+        ;; Take from guarantor if needed
+        int from_guarantor = 0;
+        int guarantor_base_loss = 0;
+        if ((remaining > 0) & (g.slice_bits() > 2)) {
+            (int gb, int gbs, int gextra, int gl, int gd, int glp, slice gg, slice gcol, cell gp) = load_user(users, g);
+            from_guarantor = min(gextra, remaining);
+            
+            ;; Guarantor loses less base if paying with money
+            if (from_guarantor >= remaining) {
+                guarantor_base_loss = days_since * 2;  ;; -2 per day (paid with money)
+            } else {
+                guarantor_base_loss = days_since * 5;  ;; -5 per day (couldn't cover)
+            }
+            
+            users = save_user(users, g, gb, gbs - guarantor_base_loss, gextra - from_guarantor, gl, gd, glp, gg, gcol, gp);
+        }
+        
+        ;; Update borrower
+        users = save_user(users, borrower, bal, base - borrower_base_loss, extra - from_borrower, loan, due, now(), g, col, pos);
+        
+        ;; Recovered goes to pool
+        int recovered = from_borrower + from_guarantor;
+        
+        ;; Caller reward: 10% of recovered
+        int reward = recovered / 10;
+        if (reward > 0) {
+            (int cb, int cbs, int ce, int cl, int cd, int clp, slice cg, slice ccol, cell cp) = load_user(users, sender);
+            users = save_user(users, sender, cb + reward, cbs, ce, cl, cd, clp, cg, ccol, cp);
+        }
+        
+        ;; If both borrower and guarantor have 0 extra and base < 100, mark for sale
+        int borrower_extra_left = extra - from_borrower;
+        int guarantor_extra_left = 0;
+        if (g.slice_bits() > 2) {
+            (_, _, int ge, _, _, _, _, _, _) = load_user(users, g);
+            guarantor_extra_left = ge;
+        }
+        
+        if ((borrower_extra_left == 0) & (guarantor_extra_left == 0) & (base - borrower_base_loss < 100)) {
+            ;; Mark as bad debt (base=0 means available for sale)
+            users = save_user(users, borrower, bal, 0, 0, loan, due, now(), null_addr, null_addr, pos);
+            save_storage(master, shard, pool + recovered - reward, borrowed, prices, users);
+        } else {
+            save_storage(master, shard, pool + recovered - reward, borrowed, prices, users);
+        }
+        return ();
+    }
+    
+    ;; SELL DEBT - pool sells bad debt to collector at discount
+    ;; Collector pays X tokens, gets ownership of loan worth Y (X < Y)
+    if (op == op::sell_debt) {
+        slice debtor = body~load_msg_addr();
+        int bid = body~load_coins();  ;; collector's bid
+        throw_unless(102, shard_of(sender) == shard);
+        throw_unless(102, shard_of(debtor) == shard);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        
+        (int dbal, int dbase, int dextra, int dloan, int ddue, int dlp, slice dg, slice dcol, cell dpos) = load_user(users, debtor);
+        throw_unless(500, dloan > 0);
+        throw_unless(501, dbase == 0);  ;; must be marked as bad debt
+        throw_unless(502, dcol.slice_bits() <= 2);  ;; not already sold
+        
+        ;; Minimum bid: 10% of loan
+        throw_unless(503, bid >= dloan / 10);
+        
+        ;; Collector pays
+        (int cbal, int cbase, int cextra, int cloan, int cdue, int clp, slice cg, slice ccol, cell cpos) = load_user(users, sender);
+        throw_unless(504, cbal >= bid);
+        
+        ;; Transfer ownership
+        users = save_user(users, sender, cbal - bid, cbase + 1, cextra, cloan, cdue, clp, cg, ccol, cpos);
+        users = save_user(users, debtor, dbal, 1, dextra, dloan, ddue, dlp, null_addr, sender, dpos);  ;; base=1 (not blacklisted but restricted)
+        
+        ;; Pool receives bid
+        save_storage(master, shard, pool + bid, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; SETTLE DEBT - collector accepts partial payment
+    if (op == op::settle_debt) {
+        slice debtor = body~load_msg_addr();
+        int accept_amount = body~load_coins();  ;; amount collector accepts as full settlement
+        throw_unless(102, shard_of(debtor) == shard);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        
+        (int dbal, int dbase, int dextra, int dloan, int ddue, int dlp, slice dg, slice dcol, cell dpos) = load_user(users, debtor);
+        throw_unless(600, dloan > 0);
+        throw_unless(601, equal_slices(sender, dcol));  ;; only collector can settle
+        throw_unless(602, accept_amount <= dloan);
+        throw_unless(603, dbal >= accept_amount);
+        
+        ;; Debtor pays, debt cleared
+        (int cbal, int cbase, int cextra, int cloan, int cdue, int clp, slice cg, slice ccol, cell cpos) = load_user(users, sender);
+        users = save_user(users, sender, cbal + accept_amount, cbase + 2, cextra, cloan, cdue, clp, cg, ccol, cpos);  ;; collector +2 base
+        users = save_user(users, debtor, dbal - accept_amount, dbase + 30, dextra, 0, 0, 0, null_addr, null_addr, dpos);  ;; debtor rehabilitated
+        
+        save_storage(master, shard, pool, borrowed - dloan, prices, users);
+        return ();
+    }
+    
+    ;; UPDATE PRICE
+    if (op == op::update_price) {
+        int market = body~load_uint(8);
+        int price = body~load_uint(64);
+        prices~udict_set_builder(8, market, begin_cell().store_uint(price, 64));
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; OPEN POSITION
+    if (op == op::open_position) {
+        int market = body~load_uint(8);
+        int size = body~load_int(64);
+        int margin = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        throw_unless(400, bal >= margin);
+        throw_unless(403, col.slice_bits() <= 2);  ;; can't trade if debt sold
+        (slice pd, int hp) = prices.udict_get?(8, market);
+        throw_unless(401, hp);
+        int price = pd~load_uint(64);
+        int abs_size = size;
+        if (size < 0) { abs_size = - size; }
+        int notional = muldiv(abs_size, price, 1000000000);
+        throw_unless(402, notional / margin <= max_leverage(base));
+        pos~udict_set_builder(8, market, begin_cell().store_int(size, 64).store_uint(price, 64).store_uint(margin, 64));
+        users = save_user(users, sender, bal - margin, base, extra, loan, due, lp, g, col, pos);
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; CLOSE POSITION
+    if (op == op::close_position) {
+        int market = body~load_uint(8);
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, cell pos) = load_user(users, sender);
+        (slice posd, int hp) = pos.udict_get?(8, market);
+        throw_unless(410, hp);
+        int size = posd~load_int(64);
+        int entry = posd~load_uint(64);
+        int margin = posd~load_uint(64);
+        (slice pd, _) = prices.udict_get?(8, market);
+        int curr = pd~load_uint(64);
+        int pnl = 0;
+        if (size > 0) {
+            pnl = muldiv(size, curr - entry, 1000000000);
+        } else {
+            pnl = muldiv(- size, entry - curr, 1000000000);
+        }
+        int final = margin + pnl;
+        if (final < 0) { final = 0; }
+        pos~udict_delete?(8, market);
+        int score_change = 0;
+        if (pnl > 0) { score_change = 5; }
+        users = save_user(users, sender, bal + final, base + score_change, extra, loan, due, lp, g, col, pos);
+        save_storage(master, shard, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+(int, int, int, int, int, int, int, int, int) get_user_full(slice addr) method_id {
+    (_, int shard, _, _, _, cell users) = load_storage();
+    if (shard_of(addr) != shard) { return (0,0,0,0,0,0,0,0,0); }
+    (int bal, int base, int extra, int loan, int due, int lp, slice g, slice col, _) = load_user(users, addr);
+    int glim = 0;
+    if (g.slice_bits() > 2) {
+        (_, _, int ge, _, _, _, _, _, _) = load_user(users, g);
+        glim = ge / 2;
+    }
+    int max_l = base_loan_limit(base) + extra / 2 + glim;
+    int overdue_days = 0;
+    if ((loan > 0) & (now() > due)) {
+        overdue_days = (now() - due) / SECONDS_PER_DAY;
+    }
+    int has_collector = (col.slice_bits() > 2) ? 1 : 0;
+    return (bal, base, extra, loan, due, max_l, max_leverage(base), overdue_days, has_collector);
+}
+
+(int, int, int) get_position(slice addr, int market) method_id {
+    (_, int shard, _, _, _, cell users) = load_storage();
+    if (shard_of(addr) != shard) { return (0,0,0); }
+    (_, _, _, _, _, _, _, _, cell pos) = load_user(users, addr);
+    (slice d, int f) = pos.udict_get?(8, market);
+    if (~ f) { return (0,0,0); }
+    return (d~load_int(64), d~load_uint(64), d~load_uint(64));
+}
+
+(int, int) get_pool() method_id {
+    (_, _, int pool, int borrowed, _, _) = load_storage();
+    return (pool, borrowed);
+}
+
+;; Get bad debts available for purchase
+(int) get_debt_for_sale(slice debtor) method_id {
+    (_, int shard, _, _, _, cell users) = load_storage();
+    if (shard_of(debtor) != shard) { return 0; }
+    (_, int base, _, int loan, _, _, _, slice col, _) = load_user(users, debtor);
+    if ((base == 0) & (loan > 0) & (col.slice_bits() <= 2)) {
+        return loan;  ;; available for purchase
+    }
+    return 0;
+}

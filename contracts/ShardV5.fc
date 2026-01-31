@@ -1,0 +1,297 @@
+;; UEP-1 Shard v5 - FULL BANKING + PERP TRADING
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x1;
+const op::gasless_transfer = 0x20;
+const op::internal_credit = 0x10;
+const op::borrow = 0x82;
+const op::repay = 0x83;
+const op::delegate = 0x92;
+const op::open_position = 0xb0;
+const op::close_position = 0xb1;
+const op::update_price = 0xb2;
+const op::liquidate = 0xb3;
+
+int get_shard_for_addr(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252;
+}
+
+;; Storage: master, shard_id, pool, borrowed, prices{market->price}, users{}
+(slice, int, int, int, cell, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(4), ds~load_uint(120), ds~load_uint(120), ds~load_dict(), ds~load_dict());
+}
+
+() save_storage(slice master, int shard_id, int pool, int borrowed, cell prices, cell users) impure inline {
+    set_data(begin_cell()
+        .store_slice(master).store_uint(shard_id, 4)
+        .store_uint(pool, 120).store_uint(borrowed, 120)
+        .store_dict(prices).store_dict(users).end_cell());
+}
+
+int addr_key(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; User: balance:120 | score:16 | loan:64 | loan_due:32 | ref{positions}
+;; Position: market:8 | size:64(signed) | entry:64 | margin:64
+(int, int, int, int, cell) load_user(cell users, slice addr) inline {
+    (slice data, int found) = users.udict_get?(256, addr_key(addr));
+    if (~ found) { return (0, 500, 0, 0, new_dict()); }
+    return (data~load_uint(120), data~load_uint(16), data~load_uint(64), data~load_uint(32), data~load_dict());
+}
+
+cell save_user(cell users, slice addr, int bal, int score, int loan, int due, cell positions) inline {
+    return users.udict_set_builder(256, addr_key(addr), begin_cell()
+        .store_uint(bal, 120).store_uint(min(score, 1000), 16)
+        .store_uint(loan, 64).store_uint(due, 32).store_dict(positions));
+}
+
+int max_loan(int score) inline {
+    if (score < 300) { return 0; }
+    if (score < 500) { return 10000000000; }
+    if (score < 700) { return 100000000000; }
+    if (score < 900) { return 1000000000000; }
+    return 10000000000000;
+}
+
+;; Max leverage based on score
+int max_leverage(int score) inline {
+    if (score < 200) { return 1; }
+    if (score < 400) { return 2; }
+    if (score < 600) { return 5; }
+    if (score < 800) { return 10; }
+    return 20;
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice master, int shard_id, int pool, int borrowed, cell prices, cell users) = load_storage();
+    
+    ;; TRANSFER
+    if (op == op::transfer) {
+        int amount = body~load_coins();
+        slice to = body~load_msg_addr();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, sender);
+        throw_unless(100, bal >= amount);
+        
+        users = save_user(users, sender, bal - amount, score + 1, loan, due, pos);
+        
+        if (get_shard_for_addr(to) == shard_id) {
+            (int tb, int ts, int tl, int td, cell tp) = load_user(users, to);
+            users = save_user(users, to, tb + amount, ts, tl, td, tp);
+        } else {
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(master).store_coins(20000000).store_uint(0, 107)
+                .store_uint(op::internal_credit, 32).store_uint(query_id, 64)
+                .store_slice(to).store_coins(amount).end_cell(), 1);
+        }
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; INTERNAL CREDIT
+    if (op == op::internal_credit) {
+        throw_unless(103, equal_slices(sender, master));
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        (int tb, int ts, int tl, int td, cell tp) = load_user(users, to);
+        users = save_user(users, to, tb + amount, ts, tl, td, tp);
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; BORROW
+    if (op == op::borrow) {
+        int amount = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, sender);
+        throw_unless(200, max_loan(score) >= loan + amount);
+        throw_unless(201, amount <= pool - borrowed);
+        
+        int fee = amount / 200;
+        users = save_user(users, sender, bal + amount - fee, score, loan + amount, now() + 2592000, pos);
+        save_storage(master, shard_id, pool + fee, borrowed + amount, prices, users);
+        return ();
+    }
+    
+    ;; REPAY
+    if (op == op::repay) {
+        int amount = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, sender);
+        throw_unless(210, bal >= amount);
+        
+        int repay = min(amount, loan);
+        int new_score = (repay == loan) ? score + 20 : score;
+        users = save_user(users, sender, bal - repay, new_score, loan - repay, (loan > repay) ? due : 0, pos);
+        save_storage(master, shard_id, pool, borrowed - repay, prices, users);
+        return ();
+    }
+    
+    ;; UPDATE PRICE (oracle)
+    if (op == op::update_price) {
+        ;; TODO: check sender is oracle
+        int market = body~load_uint(8);
+        int price = body~load_uint(64);
+        prices~udict_set_builder(8, market, begin_cell().store_uint(price, 64));
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; OPEN POSITION
+    if (op == op::open_position) {
+        int market = body~load_uint(8);
+        int size = body~load_int(64);   ;; positive=long, negative=short
+        int margin = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, sender);
+        throw_unless(300, bal >= margin);
+        
+        ;; Check leverage
+        (slice price_data, int has_price) = prices.udict_get?(8, market);
+        throw_unless(301, has_price);
+        int price = price_data~load_uint(64);
+        
+        int notional = muldiv(size > 0 ? size : - size, price, 1000000000);  ;; 9 decimals
+        int leverage = notional / margin;
+        throw_unless(302, leverage <= max_leverage(score));
+        
+        ;; Store position
+        pos~udict_set_builder(8, market, begin_cell()
+            .store_int(size, 64).store_uint(price, 64).store_uint(margin, 64));
+        
+        users = save_user(users, sender, bal - margin, score, loan, due, pos);
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; CLOSE POSITION
+    if (op == op::close_position) {
+        int market = body~load_uint(8);
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, sender);
+        
+        (slice pos_data, int has_pos) = pos.udict_get?(8, market);
+        throw_unless(310, has_pos);
+        
+        int size = pos_data~load_int(64);
+        int entry = pos_data~load_uint(64);
+        int margin = pos_data~load_uint(64);
+        
+        (slice price_data, _) = prices.udict_get?(8, market);
+        int current_price = price_data~load_uint(64);
+        
+        ;; Calculate PnL
+        int pnl = 0;
+        if (size > 0) {
+            pnl = muldiv(size, current_price - entry, 1000000000);
+        } else {
+            pnl = muldiv(- size, entry - current_price, 1000000000);
+        }
+        
+        int final_amount = margin + pnl;
+        if (final_amount < 0) { final_amount = 0; }
+        
+        ;; Remove position
+        pos~udict_delete?(8, market);
+        
+        int new_score = (pnl > 0) ? score + 5 : score;  ;; +5 for profitable trade
+        users = save_user(users, sender, bal + final_amount, new_score, loan, due, pos);
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    ;; LIQUIDATE (anyone can call if margin < 5%)
+    if (op == op::liquidate) {
+        slice target = body~load_msg_addr();
+        int market = body~load_uint(8);
+        throw_unless(102, get_shard_for_addr(target) == shard_id);
+        
+        (int bal, int score, int loan, int due, cell pos) = load_user(users, target);
+        
+        (slice pos_data, int has_pos) = pos.udict_get?(8, market);
+        throw_unless(320, has_pos);
+        
+        int size = pos_data~load_int(64);
+        int entry = pos_data~load_uint(64);
+        int margin = pos_data~load_uint(64);
+        
+        (slice price_data, _) = prices.udict_get?(8, market);
+        int current_price = price_data~load_uint(64);
+        
+        ;; Calculate current margin ratio
+        int pnl = (size > 0) 
+            ? muldiv(size, current_price - entry, 1000000000)
+            : muldiv(- size, entry - current_price, 1000000000);
+        
+        int equity = margin + pnl;
+        int notional = muldiv(size > 0 ? size : - size, current_price, 1000000000);
+        
+        ;; Must be < 5% margin
+        throw_unless(321, equity * 100 < notional * 5);
+        
+        ;; Liquidate
+        pos~udict_delete?(8, market);
+        
+        ;; Liquidator reward: 5% of margin
+        int reward = margin / 20;
+        int remaining = (equity > reward) ? equity - reward : 0;
+        
+        users = save_user(users, target, bal + remaining, max(score - 50, 0), loan, due, pos);
+        
+        ;; Pay liquidator
+        (int lb, int ls, int ll, int ld, cell lp) = load_user(users, sender);
+        users = save_user(users, sender, lb + reward, ls, ll, ld, lp);
+        
+        save_storage(master, shard_id, pool, borrowed, prices, users);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+;; Get ALL user data + positions
+(int, int, int, int, int, int) get_user_data(slice addr) method_id {
+    (_, int shard_id, _, _, _, cell users) = load_storage();
+    if (get_shard_for_addr(addr) != shard_id) { return (0, 0, 0, 0, 0, 0); }
+    (int bal, int score, int loan, int due, _) = load_user(users, addr);
+    return (bal, score, loan, due, max_loan(score), max_leverage(score));
+}
+
+(int, int, int) get_position(slice addr, int market) method_id {
+    (_, int shard_id, _, _, _, cell users) = load_storage();
+    if (get_shard_for_addr(addr) != shard_id) { return (0, 0, 0); }
+    (_, _, _, _, cell pos) = load_user(users, addr);
+    (slice data, int found) = pos.udict_get?(8, market);
+    if (~ found) { return (0, 0, 0); }
+    return (data~load_int(64), data~load_uint(64), data~load_uint(64));
+}
+
+int get_price(int market) method_id {
+    (_, _, _, _, cell prices, _) = load_storage();
+    (slice data, int found) = prices.udict_get?(8, market);
+    if (~ found) { return 0; }
+    return data~load_uint(64);
+}
+
+(int, int) get_pool_stats() method_id {
+    (_, _, int pool, int borrowed, _, _) = load_storage();
+    return (pool, borrowed);
+}

@@ -1,0 +1,67 @@
+;; Simple TEP-62 NFT Item for testing
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x5fcc3d14;
+const op::ownership_assigned = 0x05138d91;
+
+;; Storage: owner
+slice load_owner() inline {
+    slice ds = get_data().begin_parse();
+    return ds~load_msg_addr();
+}
+
+() save_owner(slice owner) impure inline {
+    set_data(begin_cell().store_slice(owner).end_cell());
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    ;; TRANSFER
+    if (op == op::transfer) {
+        slice owner = load_owner();
+        throw_unless(401, equal_slices(sender, owner));
+        
+        slice new_owner = body~load_msg_addr();
+        slice response_dest = body~load_msg_addr();
+        body~load_int(1);  ;; custom_payload flag
+        int fwd_amount = body~load_coins();
+        
+        save_owner(new_owner);
+        
+        ;; Notify new owner
+        cell fwd_payload = body.slice_refs() ? body~load_ref() : begin_cell().end_cell();
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(new_owner).store_coins(fwd_amount)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(op::ownership_assigned, 32).store_uint(query_id, 64)
+                .store_slice(owner)  ;; prev_owner
+                .store_ref(fwd_payload)
+                .end_cell())
+            .end_cell(), 1);
+        
+        ;; Excess to response_dest
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6).store_slice(response_dest).store_coins(0)
+            .store_uint(0, 107)
+            .end_cell(), 64);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+slice get_owner() method_id {
+    return load_owner();
+}

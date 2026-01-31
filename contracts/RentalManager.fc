@@ -1,0 +1,304 @@
+;; UEP-1 Rental Manager for TEP-62 NFTs
+;; NFT transfers to this contract, we track rental rights
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::ownership_assigned = 0x05138d91;  ;; TEP-62 NFT received
+const op::list = 0x44;
+const op::delist = 0x45;
+const op::rent = 0x46;
+const op::claim = 0x47;
+const op::gasless_rent = 0x48;
+
+;; Storage: rentals dict {nft_addr_hash -> owner, renter, end_time, price, token, balance}
+cell load_rentals() inline {
+    slice ds = get_data().begin_parse();
+    return ds~load_dict();
+}
+
+() save_rentals(cell rentals) impure inline {
+    set_data(begin_cell().store_dict(rentals).end_cell());
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; NFT data stored as: cell{ owner, renter } | end_time(32) | price(64) | ref{ token, balance }
+(slice, slice, int, int, slice, int) load_nft_data(slice data) inline {
+    cell addrs = data~load_ref();
+    slice as = addrs.begin_parse();
+    slice owner = as~load_msg_addr();
+    slice renter = as~load_msg_addr();
+    int rent_end = data~load_uint(32);
+    int price = data~load_uint(64);
+    cell extra = data~load_ref();
+    slice es = extra.begin_parse();
+    slice token = es~load_msg_addr();
+    int bal = es~load_coins();
+    return (owner, renter, rent_end, price, token, bal);
+}
+
+cell save_nft_data(slice owner, slice renter, int rent_end, int price, slice token, int bal) inline {
+    return begin_cell()
+        .store_ref(begin_cell().store_slice(owner).store_slice(renter).end_cell())
+        .store_uint(rent_end, 32)
+        .store_uint(price, 64)
+        .store_ref(begin_cell().store_slice(token).store_coins(bal).end_cell())
+        .end_cell();
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    cell rentals = load_rentals();
+    
+    ;; NFT RECEIVED (TEP-62 ownership_assigned)
+    if (op == op::ownership_assigned) {
+        ;; sender = NFT item address
+        ;; body: query_id already loaded, prev_owner, forward_payload
+        slice prev_owner = body~load_msg_addr();
+        
+        ;; Check forward_payload for list params
+        if (body.slice_refs()) {
+            slice fwd = body~load_ref().begin_parse();
+            if (fwd.slice_bits() >= 32) {
+                int fwd_op = fwd~load_uint(32);
+                if (fwd_op == op::list) {
+                    int price = fwd~load_coins();
+                    slice token = fwd~load_msg_addr();
+                    
+                    ;; Store rental listing
+                    rentals~udict_set_builder(256, addr_hash(sender),
+                        begin_cell()
+                            .store_slice(prev_owner)  ;; real owner
+                            .store_uint(0, 2)         ;; renter = null
+                            .store_uint(0, 32)        ;; until
+                            .store_coins(price)       ;; price per day
+                            .store_slice(token)       ;; payment token
+                            .store_coins(0));         ;; accumulated balance
+                    save_rentals(rentals);
+                    return ();
+                }
+            }
+        }
+        
+        ;; No list params - just store owner, not listed
+        rentals~udict_set_builder(256, addr_hash(sender),
+            begin_cell()
+                .store_slice(prev_owner)
+                .store_uint(0, 2).store_uint(0, 32).store_coins(0)
+                .store_uint(0, 2).store_coins(0));
+        save_rentals(rentals);
+        return ();
+    }
+    
+    ;; DELIST - owner takes NFT back (only if not rented)
+    if (op == op::delist) {
+        slice nft = body~load_msg_addr();
+        int key = addr_hash(nft);
+        
+        (slice data, int found) = rentals.udict_get?(256, key);
+        throw_unless(404, found);
+        
+        slice owner = data~load_msg_addr();
+        throw_unless(401, equal_slices(sender, owner));
+        
+        slice renter = data~load_msg_addr();
+        int end_time = data~load_uint(32);
+        throw_unless(402, now() > end_time);  ;; can't delist while rented
+        
+        data~load_coins();  ;; skip price
+        slice token = data~load_msg_addr();
+        int bal = data~load_coins();
+        
+        ;; Remove from rentals
+        rentals~udict_delete?(256, key);
+        save_rentals(rentals);
+        
+        ;; Transfer NFT back to owner
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(nft).store_coins(50000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x5fcc3d14, 32)  ;; TEP-62 transfer
+                .store_uint(query_id, 64)
+                .store_slice(owner)  ;; new_owner
+                .store_slice(owner)  ;; response_destination
+                .store_uint(0, 1)    ;; no custom_payload
+                .store_coins(1)      ;; forward_amount
+                .store_uint(0, 1)    ;; no forward_payload
+                .end_cell())
+            .end_cell(), 1);
+        
+        ;; Send accumulated balance if any
+        if (bal > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)  ;; route_credit
+                    .store_slice(owner).store_coins(bal)
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    ;; RENT (pay with TON for testing)
+    if (op == op::rent) {
+        slice nft = body~load_msg_addr();
+        int days = body~load_uint(16);
+        
+        int key = addr_hash(nft);
+        (slice data, int found) = rentals.udict_get?(256, key);
+        throw_unless(404, found);
+        
+        slice owner = data~load_msg_addr();
+        data~load_msg_addr();  ;; skip old renter
+        int rent_end = data~load_uint(32);
+        int price = data~load_coins();
+        slice token = data~load_msg_addr();
+        int bal = data~load_coins();
+        
+        throw_unless(403, price > 0);
+        throw_unless(405, now() > rent_end);
+        
+        int required = price * days;
+        throw_unless(406, msg_value >= required + 50000000);  ;; price + gas
+        
+        ;; Update rental
+        rentals~udict_set_builder(256, key,
+            begin_cell()
+                .store_slice(owner)
+                .store_slice(sender)  ;; renter = sender
+                .store_uint(now() + days * 86400, 32)
+                .store_coins(price)
+                .store_slice(token)
+                .store_coins(bal + required));
+        save_rentals(rentals);
+        
+        ;; Send excess back
+        int excess = msg_value - required - 50000000;
+        if (excess > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(sender).store_coins(excess).store_uint(0, 107)
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    ;; GASLESS RENT (from GasStation via TokenMaster)
+    ;; Tokens already debited from renter, credited here
+    if (op == op::gasless_rent) {
+        slice nft = body~load_msg_addr();
+        slice renter = body~load_msg_addr();
+        int days = body~load_uint(16);
+        int paid = body~load_coins();
+        
+        int key = addr_hash(nft);
+        (slice data, int found) = rentals.udict_get?(256, key);
+        throw_unless(404, found);
+        
+        slice owner = data~load_msg_addr();
+        data~load_msg_addr();  ;; skip old renter
+        int rent_end = data~load_uint(32);
+        int price = data~load_coins();
+        slice token = data~load_msg_addr();
+        int bal = data~load_coins();
+        
+        throw_unless(403, price > 0);       ;; must be listed
+        throw_unless(405, now() > rent_end);   ;; not currently rented
+        throw_unless(406, paid >= price * days);
+        
+        ;; Update rental
+        rentals~udict_set_builder(256, key,
+            begin_cell()
+                .store_slice(owner)
+                .store_slice(renter)
+                .store_uint(now() + days * 86400, 32)
+                .store_coins(price)
+                .store_slice(token)
+                .store_coins(bal + paid));
+        save_rentals(rentals);
+        return ();
+    }
+    
+    ;; CLAIM - owner withdraws accumulated rent
+    if (op == op::claim) {
+        slice nft = body~load_msg_addr();
+        int key = addr_hash(nft);
+        
+        (slice data, int found) = rentals.udict_get?(256, key);
+        throw_unless(404, found);
+        
+        slice owner = data~load_msg_addr();
+        throw_unless(401, equal_slices(sender, owner));
+        
+        slice renter = data~load_msg_addr();
+        int end_time = data~load_uint(32);
+        int price = data~load_coins();
+        slice token = data~load_msg_addr();
+        int bal = data~load_coins();
+        
+        throw_unless(407, bal > 0);
+        
+        ;; Reset balance
+        rentals~udict_set_builder(256, key,
+            begin_cell()
+                .store_slice(owner).store_slice(renter)
+                .store_uint(end_time, 32).store_coins(price)
+                .store_slice(token).store_coins(0));
+        save_rentals(rentals);
+        
+        ;; Send tokens to owner
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(0, 64)
+                .store_slice(owner).store_coins(bal)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+;; Check if address can use NFT
+int can_use(slice nft, slice user) method_id {
+    cell rentals = load_rentals();
+    (slice data, int found) = rentals.udict_get?(256, addr_hash(nft));
+    if (~ found) { return 0; }
+    
+    slice owner = data~load_msg_addr();
+    if (equal_slices(user, owner)) { return -1; }
+    
+    slice renter = data~load_msg_addr();
+    int end_time = data~load_uint(32);
+    if (equal_slices(user, renter) & (now() <= end_time)) { return -1; }
+    
+    return 0;
+}
+
+;; Get rental info
+(slice, slice, int, int) get_rental(slice nft) method_id {
+    cell rentals = load_rentals();
+    (slice data, int found) = rentals.udict_get?(256, addr_hash(nft));
+    throw_unless(404, found);
+    
+    slice owner = data~load_msg_addr();
+    slice renter = data~load_msg_addr();
+    int end_time = data~load_uint(32);
+    int price = data~load_coins();
+    return (owner, renter, end_time, price);
+}

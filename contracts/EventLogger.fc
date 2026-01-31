@@ -1,0 +1,105 @@
+;; UEP Event Logger - Receives and logs events from shards
+;; Events are stored as external messages for indexers
+#include "imports/stdlib.fc";
+
+const op::log_borrow = 0xE1;
+const op::log_repay = 0xE2;
+const op::log_buy_debt = 0xE3;
+const op::log_settlement = 0xE4;
+const op::log_governance = 0xE5;
+const op::log_pause = 0xE6;
+
+;; Storage: admin | authorized_shards_dict | event_count
+(slice, cell, int) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_dict(), ds~load_uint(64));
+}
+
+() save_storage(slice admin, cell shards, int count) impure inline {
+    set_data(begin_cell().store_slice(admin).store_dict(shards).store_uint(count, 64).end_cell());
+}
+
+() emit_event(int event_type, slice data) impure inline {
+    ;; Send external message for indexers
+    send_raw_message(begin_cell()
+        .store_uint(3, 2)  ;; ext_out_msg
+        .store_uint(0, 2)  ;; addr_none src
+        .store_uint(0, 2)  ;; addr_none dest
+        .store_uint(0, 64 + 32 + 1 + 1)  ;; created_lt, created_at, init, body
+        .store_uint(event_type, 32)
+        .store_uint(now(), 32)
+        .store_slice(data)
+    .end_cell(), 0);
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    if (in_msg_body.slice_empty?()) { return (); }
+    
+    int op = in_msg_body~load_uint(32);
+    (slice admin, cell shards, int count) = load_storage();
+    
+    ;; Check if sender is authorized shard
+    (_, int authorized) = shards.udict_get?(256, slice_hash(sender));
+    throw_unless(401, authorized);
+    
+    ;; Log events
+    if (op == op::log_borrow) {
+        slice user = in_msg_body~load_msg_addr();
+        int amount = in_msg_body~load_coins();
+        emit_event(op::log_borrow, begin_cell().store_slice(user).store_coins(amount).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+    
+    if (op == op::log_repay) {
+        slice user = in_msg_body~load_msg_addr();
+        int amount = in_msg_body~load_coins();
+        int new_score = in_msg_body~load_uint(16);
+        emit_event(op::log_repay, begin_cell().store_slice(user).store_coins(amount).store_uint(new_score, 16).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+    
+    if (op == op::log_buy_debt) {
+        slice collector = in_msg_body~load_msg_addr();
+        slice debtor = in_msg_body~load_msg_addr();
+        int amount = in_msg_body~load_coins();
+        emit_event(op::log_buy_debt, begin_cell().store_slice(collector).store_slice(debtor).store_coins(amount).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+    
+    if (op == op::log_settlement) {
+        slice debtor = in_msg_body~load_msg_addr();
+        slice collector = in_msg_body~load_msg_addr();
+        int amount = in_msg_body~load_coins();
+        int pct = in_msg_body~load_uint(8);  ;; settlement percentage
+        emit_event(op::log_settlement, begin_cell().store_slice(debtor).store_slice(collector).store_coins(amount).store_uint(pct, 8).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+    
+    if (op == op::log_governance) {
+        int action = in_msg_body~load_uint(8);  ;; 1=propose, 2=vote, 3=execute
+        int param = in_msg_body~load_uint(8);
+        int value = in_msg_body~load_uint(16);
+        emit_event(op::log_governance, begin_cell().store_uint(action, 8).store_uint(param, 8).store_uint(value, 16).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+    
+    if (op == op::log_pause) {
+        int paused = in_msg_body~load_uint(1);
+        emit_event(op::log_pause, begin_cell().store_uint(paused, 1).end_cell().begin_parse());
+        save_storage(admin, shards, count + 1);
+        return ();
+    }
+}
+
+int get_event_count() method_id {
+    (_, _, int c) = load_storage();
+    return c;
+}

@@ -1,0 +1,394 @@
+;; UEP-1 Shard v8 - SUPERBANK + Governance + Collectors + Mentors
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+;; Ops - Core
+const op::internal_credit = 0x10;
+;; const op::test_mint = 0x11;  ;; REMOVED FOR PRODUCTION
+const op::withdraw_to_vault = 0x12;  ;; unwrap uXXX → XXX
+const op::borrow = 0x82;
+const op::repay = 0x83;
+
+;; Ops - Collector
+const op::buy_debt = 0x90;
+const op::sell_debt = 0x91;
+const op::settlement = 0x92;
+
+;; Ops - Mentor
+const op::set_mentor = 0xA0;
+const op::remove_mentee = 0xA1;
+
+;; Ops - Governance
+const op::propose = 0xD1;
+const op::vote = 0xD2;
+const op::execute = 0xD3;
+const op::cancel = 0xD4;
+const op::emergency_pause = 0xDF;
+const op::emergency_unpause = 0xDE;
+
+const SECONDS_PER_DAY = 86400;
+const TIMELOCK = 604800;  ;; 7 days for production
+const MAX_MENTEES = 3;
+
+int shard_of(slice addr) inline { return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252; }
+int addr_key(slice addr) inline { return cell_hash(begin_cell().store_slice(addr).end_cell()); }
+
+;; Storage: master | shard:4 | admin | paused:1 | config | pending | users
+(slice, int, slice, int, cell, cell, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(4), ds~load_msg_addr(), ds~load_uint(1), ds~load_ref(), ds~load_ref(), ds~load_dict());
+}
+
+() save_storage(slice master, int shard, slice admin, int paused, cell config, cell pending, cell users) impure inline {
+    set_data(begin_cell().store_slice(master).store_uint(shard, 4).store_slice(admin)
+        .store_uint(paused, 1).store_ref(config).store_ref(pending).store_dict(users).end_cell());
+}
+
+;; Config: 9 params × 16 bits
+(int, int, int, int, int, int, int, int, int) load_config(cell config) inline {
+    slice cs = config.begin_parse();
+    return (cs~load_uint(16), cs~load_uint(16), cs~load_uint(16), cs~load_uint(16), cs~load_uint(16),
+            cs~load_uint(16), cs~load_uint(16), cs~load_uint(16), cs~load_uint(16));
+}
+
+cell save_config(int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9) inline {
+    return begin_cell().store_uint(p1,16).store_uint(p2,16).store_uint(p3,16).store_uint(p4,16)
+        .store_uint(p5,16).store_uint(p6,16).store_uint(p7,16).store_uint(p8,16).store_uint(p9,16).end_cell();
+}
+
+int get_param(cell config, int p) inline {
+    (int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9) = load_config(config);
+    if (p == 1) { return p1; } if (p == 2) { return p2; } if (p == 3) { return p3; }
+    if (p == 4) { return p4; } if (p == 5) { return p5; } if (p == 6) { return p6; }
+    if (p == 7) { return p7; } if (p == 8) { return p8; } return p9;
+}
+
+;; Pending: param:8 | value:16 | execute_after:32 | votes_for:64 | votes_against:64 | voters:dict
+(int, int, int, int, int, cell) load_pending(cell pending) inline {
+    slice cs = pending.begin_parse();
+    if (cs.slice_bits() < 8) { return (0, 0, 0, 0, 0, new_dict()); }
+    return (cs~load_uint(8), cs~load_uint(16), cs~load_uint(32), cs~load_uint(64), cs~load_uint(64), cs~load_dict());
+}
+
+cell save_pending(int param, int val, int t, int vf, int va, cell voters) inline {
+    return begin_cell().store_uint(param,8).store_uint(val,16).store_uint(t,32).store_uint(vf,64).store_uint(va,64).store_dict(voters).end_cell();
+}
+
+;; User: bal:120 | bscore:16 | cscore:16 | repaid:64 | loan:64 | due:32 | collector:addr | mentor:addr | mentees:8
+(int, int, int, int, int, int, slice, slice, int) load_user(cell users, slice addr) inline {
+    (slice d, int f) = users.udict_get?(256, addr_key(addr));
+    slice n = begin_cell().store_uint(0,2).end_cell().begin_parse();
+    if (~ f) { return (0, 0, 0, 0, 0, 0, n, n, 0); }
+    return (d~load_uint(120), d~load_uint(16), d~load_uint(16), d~load_uint(64), d~load_uint(64), d~load_uint(32), d~load_msg_addr(), d~load_msg_addr(), d~load_uint(8));
+}
+
+cell save_user(cell users, slice addr, int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) inline {
+    return users.udict_set_builder(256, addr_key(addr), begin_cell()
+        .store_uint(bal, 120).store_uint(min(max(bs,0),65535), 16).store_uint(min(max(cs,0),65535), 16)
+        .store_uint(rep, 64).store_uint(loan, 64).store_uint(due, 32).store_slice(col).store_slice(ment).store_uint(min(mc,255), 8));
+}
+
+int loan_limit(int score, int repaid, int mult, int pct) inline {
+    int by_score = score * mult * 1000000000;  ;; score gives nano
+    int by_repaid = muldiv(repaid, pct, 100);
+    return min(by_score, by_repaid);
+}
+
+int check_20pct(int old, int new) inline {
+    return (new >= muldiv(old, 80, 100)) & (new <= muldiv(old, 120, 100));
+}
+
+;; Effective collect_score (own + mentor's if has mentor)
+int eff_cscore(cell users, int own_cscore, slice mentor) inline {
+    if (mentor.slice_bits() <= 2) { return own_cscore; }
+    (_, _, int mcs, _, _, _, _, _, _) = load_user(users, mentor);
+    return max(own_cscore, mcs);  ;; use mentor's score if higher
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int qid = body~load_uint(64);
+    (slice master, int shard, slice admin, int paused, cell config, cell pending, cell users) = load_storage();
+    (int cfg1, int cfg2, int cfg3, int cfg4, int cfg5, int cfg6, int cfg7, int cfg8, int cfg9) = load_config(config);
+    ;; cfg1=score_per_repay, cfg2=score_per_buyout, cfg3=loan_mult, cfg4=loan_pct
+    ;; cfg5=settle_min_pct, cfg6=settle_pool_pct, cfg7=auction_start, cfg8=auction_min, cfg9=min_cscore
+    slice null_addr = begin_cell().store_uint(0,2).end_cell().begin_parse();
+
+    ;; INTERNAL CREDIT
+    if (op == op::internal_credit) {
+        throw_unless(403, equal_slices(sender, master));
+        slice to = body~load_msg_addr();
+        int amt = body~load_coins();
+        (int b, int bs, int cs, int r, int l, int d, slice c, slice m, int mc) = load_user(users, to);
+        users = save_user(users, to, b + amt, bs, cs, r, l, d, c, m, mc);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; TEST MINT - DISABLED FOR PRODUCTION
+    ;; Uncomment only for testing with short timelock
+    ;; if (op == 0x11) {
+    ;;     throw_unless(403, equal_slices(sender, admin));
+    ;;     ...
+    ;; }
+
+    ;; WITHDRAW TO VAULT (unwrap uXXX → XXX)
+    if (op == op::withdraw_to_vault) {
+        int amt = body~load_coins();
+        slice vault = body~load_msg_addr();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        throw_unless(103, amt <= bal);
+        throw_unless(104, loan == 0);  ;; can't withdraw with active loan
+        ;; Burn tokens and notify vault
+        users = save_user(users, sender, bal - amt, bs, cs, rep, loan, due, col, ment, mc);
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(vault)
+            .store_coins(msg_value - 10000000)
+            .store_uint(0, 107)
+            .store_uint(0x50, 32)  ;; op::withdraw
+            .store_uint(qid, 64)
+            .store_coins(amt)
+            .store_slice(sender)
+        .end_cell(), 1);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; BORROW
+    if (op == op::borrow) {
+        throw_unless(400, paused == 0);
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        throw_unless(200, loan == 0);
+        throw_unless(201, col.slice_bits() <= 2);
+        int limit = loan_limit(bs, rep, cfg3, cfg4);
+        throw_unless(202, amt <= limit);
+        users = save_user(users, sender, bal + amt, bs, cs, rep, amt, now() + 30 * SECONDS_PER_DAY, null_addr, ment, mc);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; REPAY
+    if (op == op::repay) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        throw_unless(210, bal >= amt);
+        throw_unless(211, loan > 0);
+        throw_unless(212, col.slice_bits() <= 2);
+        int pay = min(amt, loan);
+        int new_bs = bs + ((pay == loan) ? (pay / 1000000000 / cfg1) : 0);  ;; convert nano to tokens first
+        users = save_user(users, sender, bal - pay, new_bs, cs, rep + pay, loan - pay, (loan > pay) ? due : 0, null_addr, ment, mc);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; BUY DEBT (collector buys from pool)
+    if (op == op::buy_debt) {
+        slice debtor = body~load_msg_addr();
+        int bid = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        throw_unless(102, shard_of(debtor) == shard);
+        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, slice dcol, slice dment, int dmc) = load_user(users, debtor);
+        throw_unless(300, dloan > 0);
+        throw_unless(301, now() > ddue + 30 * SECONDS_PER_DAY);
+        throw_unless(302, dcol.slice_bits() <= 2);
+        ;; Auction price decay
+        int days = (now() - ddue) / SECONDS_PER_DAY;
+        int pct = cfg7 - min(days, 30) * (cfg7 - cfg8) / 30;
+        throw_unless(303, bid >= muldiv(dloan, pct, 100));
+        ;; Check collector score (own or via mentor)
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, sender);
+        int eff_cs = eff_cscore(users, ccs, cment);
+        throw_unless(304, eff_cs >= cfg9);
+        throw_unless(305, cbal >= bid);
+        ;; Transfer + mentor bonus
+        int cs_gain = 1;
+        users = save_user(users, sender, cbal - bid, cbs, ccs + cs_gain, crep, cloan, cdue, ccol, cment, cmc);
+        if (cment.slice_bits() > 2) {
+            (int mb, int mbs, int mcs, int mr, int ml, int md, slice mc2, slice mm, int mmc) = load_user(users, cment);
+            users = save_user(users, cment, mb, mbs, mcs + 1, mr, ml, md, mc2, mm, mmc);  ;; mentor +1
+        }
+        users = save_user(users, debtor, dbal, 0, dcs, drep, dloan, ddue, sender, dment, dmc);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; SELL DEBT (collector sells to third party for borrow_score)
+    if (op == op::sell_debt) {
+        slice debtor = body~load_msg_addr();
+        int price = body~load_coins();
+        slice buyer = body~load_msg_addr();
+        throw_unless(102, shard_of(debtor) == shard);
+        throw_unless(102, shard_of(buyer) == shard);
+        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, slice dcol, slice dment, int dmc) = load_user(users, debtor);
+        throw_unless(400, equal_slices(sender, dcol));
+        throw_unless(401, ~ equal_slices(buyer, debtor));
+        (int bbal, int bbs, int bcs, int brep, int bloan, int bdue, slice bcol, slice bment, int bmc) = load_user(users, buyer);
+        throw_unless(402, bbal >= price);
+        ;; Buyer gets borrow_score
+        users = save_user(users, buyer, bbal - price, bbs + price / 1000000000 / cfg2, bcs, brep + price, bloan, bdue, bcol, bment, bmc);
+        ;; Collector gets paid + cscore
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, sender);
+        users = save_user(users, sender, cbal + price, cbs, ccs + 3, crep, cloan, cdue, ccol, cment, cmc);
+        ;; Debt cleared
+        users = save_user(users, debtor, dbal, dbs, dcs, drep, 0, 0, null_addr, dment, dmc);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; SETTLEMENT (debtor pays collector)
+    if (op == op::settlement) {
+        int amt = body~load_coins();
+        throw_unless(102, shard_of(sender) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        throw_unless(500, loan > 0);
+        throw_unless(501, col.slice_bits() > 2);
+        throw_unless(502, bal >= amt);
+        throw_unless(503, amt >= muldiv(loan, cfg5, 100));
+        ;; Debtor pays, gets score
+        users = save_user(users, sender, bal - amt, bs + amt / 1000000000 / cfg1, cs, rep + amt, 0, 0, null_addr, ment, mc);
+        ;; Collector gets (100-pool_pct)%, cscore based on settlement quality
+        int to_col = muldiv(amt, 100 - cfg6, 100);
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, col);
+        int cs_gain = (amt >= muldiv(loan, 70, 100)) ? 5 : ((amt >= muldiv(loan, 50, 100)) ? 1 : 0);
+        int cs_loss = (amt < muldiv(loan, 30, 100)) ? 30 : ((amt < muldiv(loan, 50, 100)) ? 10 : 0);
+        users = save_user(users, col, cbal + to_col, cbs, ccs + cs_gain - cs_loss, crep, cloan, cdue, ccol, cment, cmc);
+        ;; Mentor penalty if low settlement
+        if ((cs_loss > 0) & (cment.slice_bits() > 2)) {
+            (int mb, int mbs, int mcs, int mr, int ml, int md, slice mc2, slice mm, int mmc) = load_user(users, cment);
+            users = save_user(users, cment, mb, mbs, mcs - cs_loss / 2, mr, ml, md, mc2, mm, mmc);
+        }
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; SET MENTOR (newbie requests mentor)
+    if (op == op::set_mentor) {
+        slice mentor = body~load_msg_addr();
+        throw_unless(102, shard_of(sender) == shard);
+        throw_unless(102, shard_of(mentor) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice old_ment, int mc) = load_user(users, sender);
+        throw_unless(600, old_ment.slice_bits() <= 2);  ;; no existing mentor
+        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, slice mcol, slice mment, int mmc) = load_user(users, mentor);
+        throw_unless(601, mcs >= 200);  ;; mentor needs cscore 200+
+        throw_unless(602, mmc < MAX_MENTEES);  ;; mentor has room
+        users = save_user(users, sender, bal, bs, cs, rep, loan, due, col, mentor, mc);
+        users = save_user(users, mentor, mbal, mbs, mcs, mrep, mloan, mdue, mcol, mment, mmc + 1);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; REMOVE MENTEE (mentor removes mentee)
+    if (op == op::remove_mentee) {
+        slice mentee = body~load_msg_addr();
+        throw_unless(102, shard_of(mentee) == shard);
+        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, mentee);
+        throw_unless(700, equal_slices(sender, ment));  ;; only mentor can remove
+        users = save_user(users, mentee, bal, bs, cs, rep, loan, due, col, null_addr, mc);
+        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, slice mcol, slice mment, int mmc) = load_user(users, sender);
+        users = save_user(users, sender, mbal, mbs, mcs, mrep, mloan, mdue, mcol, mment, max(mmc - 1, 0));
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    ;; === GOVERNANCE ===
+
+    if (op == op::propose) {
+        throw_unless(600, equal_slices(sender, admin));
+        int p = body~load_uint(8);
+        int v = body~load_uint(16);
+        throw_unless(601, check_20pct(get_param(config, p), v));
+        pending = save_pending(p, v, now() + TIMELOCK, 0, 0, new_dict());
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    if (op == op::vote) {
+        int support = body~load_uint(1);
+        throw_unless(102, shard_of(sender) == shard);
+        (int p, int v, int t, int vf, int va, cell voters) = load_pending(pending);
+        throw_unless(700, p > 0);
+        throw_unless(701, now() < t);
+        (_, int found) = voters.udict_get?(256, addr_key(sender));
+        throw_unless(702, ~ found);
+        (int bal, _, _, _, _, _, _, _, _) = load_user(users, sender);
+        throw_unless(703, bal > 0);
+        voters~udict_set_builder(256, addr_key(sender), begin_cell().store_uint(1, 1));
+        pending = save_pending(p, v, t, vf + (support ? bal : 0), va + (support ? 0 : bal), voters);
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    if (op == op::execute) {
+        (int p, int v, int t, int vf, int va, _) = load_pending(pending);
+        throw_unless(800, p > 0);
+        throw_unless(801, now() >= t);
+        throw_unless(802, vf >= va);
+        (int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9) = load_config(config);
+        if (p == 1) { p1 = v; } if (p == 2) { p2 = v; } if (p == 3) { p3 = v; }
+        if (p == 4) { p4 = v; } if (p == 5) { p5 = v; } if (p == 6) { p6 = v; }
+        if (p == 7) { p7 = v; } if (p == 8) { p8 = v; } if (p == 9) { p9 = v; }
+        config = save_config(p1, p2, p3, p4, p5, p6, p7, p8, p9);
+        pending = begin_cell().end_cell();
+        save_storage(master, shard, admin, paused, config, pending, users);
+        return ();
+    }
+
+    if (op == op::cancel) {
+        throw_unless(900, equal_slices(sender, admin));
+        save_storage(master, shard, admin, paused, config, begin_cell().end_cell(), users);
+        return ();
+    }
+
+    if (op == op::emergency_pause) {
+        throw_unless(910, equal_slices(sender, admin));
+        save_storage(master, shard, admin, 1, config, pending, users);
+        return ();
+    }
+
+    if (op == op::emergency_unpause) {
+        throw_unless(920, equal_slices(sender, admin));
+        save_storage(master, shard, admin, 0, config, pending, users);
+        return ();
+    }
+
+    throw(0xffff);
+}
+
+;; === GETTERS ===
+
+(int, int, int, int, int, int, int, int) get_user(slice addr) method_id {
+    (_, int shard, _, _, cell config, _, cell users) = load_storage();
+    if (shard_of(addr) != shard) { return (0,0,0,0,0,0,0,0); }
+    (int cfg1, int cfg2, int cfg3, int cfg4, _, _, _, _, _) = load_config(config);
+    (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, addr);
+    int limit = loan_limit(bs, rep, cfg3, cfg4);
+    int has_col = (col.slice_bits() > 2) ? 1 : 0;
+    int has_ment = (ment.slice_bits() > 2) ? 1 : 0;
+    return (bal, bs, cs, rep, loan, limit, has_col, has_ment + mc * 256);
+}
+
+(int, int, int, int, int, int, int, int, int) get_config() method_id {
+    (_, _, _, _, cell config, _, _) = load_storage();
+    return load_config(config);
+}
+
+(int, int, int, int, int) get_pending() method_id {
+    (_, _, _, _, _, cell pending, _) = load_storage();
+    (int p, int v, int t, int vf, int va, _) = load_pending(pending);
+    return (p, v, t, vf, va);
+}
+
+int is_paused() method_id {
+    (_, _, _, int paused, _, _, _) = load_storage();
+    return paused;
+}

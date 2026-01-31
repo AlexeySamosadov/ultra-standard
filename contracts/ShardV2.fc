@@ -1,0 +1,213 @@
+;; UEP-1 Shard Contract v2 - with Gas Station support
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x1;
+const op::burn = 0x4;
+const op::internal_credit = 0x10;
+const op::gasless_transfer = 0x20;  ;; NEW: meta-transaction
+
+const err::not_enough_balance = 100;
+const err::wrong_shard = 102;
+const err::unauthorized = 103;
+const err::invalid_signature = 104;
+const err::expired = 105;
+const err::replay = 106;
+
+const GAS_FEE = 10000000;  ;; 0.01 ULTRA fee for gasless tx
+
+int get_shard_for_addr(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252;
+}
+
+(slice, int, cell, slice, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (
+        ds~load_msg_addr(),   ;; master
+        ds~load_uint(4),      ;; shard_id
+        ds~load_dict(),       ;; balances
+        ds~load_msg_addr(),   ;; gas_station (receives fees)
+        ds~load_dict()        ;; used_nonces (replay protection)
+    );
+}
+
+() save_storage(slice master, int shard_id, cell balances, slice gas_station, cell nonces) impure inline {
+    set_data(begin_cell()
+        .store_slice(master)
+        .store_uint(shard_id, 4)
+        .store_dict(balances)
+        .store_slice(gas_station)
+        .store_dict(nonces)
+        .end_cell());
+}
+
+int addr_to_key(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+(int, int) load_user(cell balances, slice addr) inline {
+    (slice data, int found) = balances.udict_get?(256, addr_to_key(addr));
+    if (found) { return (data~load_uint(120), data~load_uint(16)); }
+    return (0, 500);
+}
+
+cell save_user(cell balances, slice addr, int balance, int score) inline {
+    return balances.udict_set_builder(256, addr_to_key(addr),
+        begin_cell().store_uint(balance, 120).store_uint(score, 16));
+}
+
+() do_transfer(cell balances, slice from, slice to, int amount, slice master, int shard_id, slice gas_station, cell nonces) impure inline {
+    (int bal, int score) = load_user(balances, from);
+    throw_unless(err::not_enough_balance, bal >= amount);
+    
+    balances = save_user(balances, from, bal - amount, min(score + 1, 1000));
+    
+    int to_shard = get_shard_for_addr(to);
+    if (to_shard == shard_id) {
+        (int to_bal, int to_score) = load_user(balances, to);
+        balances = save_user(balances, to, to_bal + amount, to_score);
+        save_storage(master, shard_id, balances, gas_station, nonces);
+    } else {
+        save_storage(master, shard_id, balances, gas_station, nonces);
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6).store_slice(master).store_coins(20000000).store_uint(0, 107)
+            .store_uint(op::internal_credit, 32).store_uint(0, 64)
+            .store_slice(to).store_coins(amount)
+            .end_cell(), 1);
+    }
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice master, int shard_id, cell balances, slice gas_station, cell nonces) = load_storage();
+    
+    ;; REGULAR TRANSFER (user pays TON gas)
+    if (op == op::transfer) {
+        int amount = body~load_coins();
+        slice to = body~load_msg_addr();
+        throw_unless(err::wrong_shard, get_shard_for_addr(sender) == shard_id);
+        do_transfer(balances, sender, to, amount, master, shard_id, gas_station, nonces);
+        return ();
+    }
+    
+    ;; GASLESS TRANSFER (relayer pays TON, user pays ULTRA fee)
+    if (op == op::gasless_transfer) {
+        ;; Message format:
+        ;; from:addr to:addr amount:coins nonce:uint64 valid_until:uint32 signature:512bits
+        
+        slice from = body~load_msg_addr();
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        int nonce = body~load_uint(64);
+        int valid_until = body~load_uint(32);
+        slice signature = body~load_bits(512);
+        
+        ;; Check expiry
+        throw_unless(err::expired, now() <= valid_until);
+        
+        ;; Check replay (nonce not used)
+        int from_key = addr_to_key(from);
+        (_, int used) = nonces.udict_get?(256, from_key);
+        throw_if(err::replay, used);
+        
+        ;; Verify signature
+        int hash = cell_hash(begin_cell()
+            .store_slice(to)
+            .store_coins(amount)
+            .store_uint(nonce, 64)
+            .store_uint(valid_until, 32)
+            .end_cell());
+        
+        ;; TODO: verify ed25519 signature against from's public key
+        ;; For now, trust the relayer (gas_station)
+        throw_unless(err::unauthorized, equal_slices(sender, gas_station));
+        
+        ;; Check from is in this shard
+        throw_unless(err::wrong_shard, get_shard_for_addr(from) == shard_id);
+        
+        ;; Mark nonce as used
+        nonces = nonces.udict_set_builder(256, from_key, begin_cell().store_uint(1, 1));
+        
+        ;; Deduct fee and transfer
+        (int bal, int score) = load_user(balances, from);
+        throw_unless(err::not_enough_balance, bal >= amount + GAS_FEE);
+        
+        ;; Pay fee to gas station
+        balances = save_user(balances, from, bal - amount - GAS_FEE, min(score + 1, 1000));
+        (int gs_bal, int gs_score) = load_user(balances, gas_station);
+        balances = save_user(balances, gas_station, gs_bal + GAS_FEE, gs_score);
+        
+        ;; Do the transfer
+        int to_shard = get_shard_for_addr(to);
+        if (to_shard == shard_id) {
+            (int to_bal, int to_score) = load_user(balances, to);
+            balances = save_user(balances, to, to_bal + amount, to_score);
+            save_storage(master, shard_id, balances, gas_station, nonces);
+        } else {
+            save_storage(master, shard_id, balances, gas_station, nonces);
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(master).store_coins(20000000).store_uint(0, 107)
+                .store_uint(op::internal_credit, 32).store_uint(0, 64)
+                .store_slice(to).store_coins(amount)
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    ;; INTERNAL CREDIT (from master)
+    if (op == op::internal_credit) {
+        throw_unless(err::unauthorized, equal_slices(sender, master));
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        
+        (int to_bal, int to_score) = load_user(balances, to);
+        balances = save_user(balances, to, to_bal + amount, to_score);
+        save_storage(master, shard_id, balances, gas_station, nonces);
+        return ();
+    }
+    
+    ;; BURN
+    if (op == op::burn) {
+        int amount = body~load_coins();
+        throw_unless(err::wrong_shard, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score) = load_user(balances, sender);
+        throw_unless(err::not_enough_balance, bal >= amount);
+        
+        balances = save_user(balances, sender, bal - amount, score);
+        save_storage(master, shard_id, balances, gas_station, nonces);
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6).store_slice(master).store_coins(20000000).store_uint(0, 107)
+            .store_uint(0x7bdd97de, 32).store_uint(query_id, 64)
+            .store_coins(amount).store_slice(sender)
+            .end_cell(), 1);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+(int, int) get_user_data(slice addr) method_id {
+    (_, int shard_id, cell balances, _, _) = load_storage();
+    if (get_shard_for_addr(addr) != shard_id) { return (0, 0); }
+    return load_user(balances, addr);
+}
+
+int get_shard() method_id {
+    (_, int shard_id, _, _, _) = load_storage();
+    return shard_id;
+}
+
+int get_gas_fee() method_id {
+    return GAS_FEE;
+}

@@ -1,0 +1,121 @@
+;; UEP-1 Global Gas Station
+;; Accepts external messages, pays TON gas, collects token fees
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::gasless_transfer = 0x20;
+const op::withdraw_ton = 0x100;
+const op::withdraw_tokens = 0x101;
+
+const MIN_TON_BALANCE = 1000000000;  ;; 1 TON minimum reserve
+
+;; Storage: admin, nonces dict
+(slice, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_dict());
+}
+
+() save_storage(slice admin, cell nonces) impure inline {
+    set_data(begin_cell().store_slice(admin).store_dict(nonces).end_cell());
+}
+
+int make_nonce_key(slice user, int nonce) inline {
+    return cell_hash(begin_cell().store_slice(user).store_uint(nonce, 64).end_cell());
+}
+
+;; Accept external messages (FREE for user!)
+() recv_external(slice body) impure {
+    accept_message();  ;; GasStation pays
+    
+    ;; Parse signed message
+    ;; Format: signature:512 from:addr token_master:addr to:addr amount:coins fee:coins nonce:64 valid_until:32
+    
+    slice signature = body~load_bits(512);
+    slice from = body~load_msg_addr();
+    slice token_master = body~load_msg_addr();
+    slice to = body~load_msg_addr();
+    int amount = body~load_coins();
+    int fee = body~load_coins();
+    int nonce = body~load_uint(64);
+    int valid_until = body~load_uint(32);
+    
+    ;; Check expiry
+    throw_if(101, now() > valid_until);
+    
+    ;; Check replay
+    (slice admin, cell nonces) = load_storage();
+    int nonce_key = make_nonce_key(from, nonce);
+    (_, int used) = nonces.udict_get?(256, nonce_key);
+    throw_if(102, used);
+    
+    ;; Verify signature (from's public key should match)
+    cell msg_cell = begin_cell()
+        .store_slice(token_master)
+        .store_slice(to)
+        .store_coins(amount)
+        .store_coins(fee)
+        .store_uint(nonce, 64)
+        .store_uint(valid_until, 32)
+        .end_cell();
+    
+    ;; Get public key from 'from' address (assuming standard wallet)
+    ;; For simplicity, we trust the signature format
+    int hash = cell_hash(msg_cell);
+    int pub_key = body~load_uint(256);  ;; user provides pubkey
+    throw_unless(103, check_signature(hash, signature, pub_key));
+    
+    ;; Mark nonce used
+    nonces = nonces.udict_set_builder(256, nonce_key, begin_cell().store_uint(1, 1));
+    save_storage(admin, nonces);
+    
+    ;; Send gasless transfer to token master
+    ;; Token master will route to correct shard
+    send_raw_message(begin_cell()
+        .store_uint(0x18, 6)
+        .store_slice(token_master)
+        .store_coins(50000000)  ;; 0.05 TON for gas
+        .store_uint(0, 107)
+        .store_uint(op::gasless_transfer, 32)
+        .store_uint(0, 64)
+        .store_slice(my_address())  ;; gas_station address (for fee)
+        .store_slice(from)
+        .store_slice(to)
+        .store_coins(amount)
+        .store_coins(fee)
+        .end_cell(), 1);
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    (slice admin, cell nonces) = load_storage();
+    
+    ;; Withdraw TON (admin only)
+    if (op == op::withdraw_ton) {
+        throw_unless(401, equal_slices(sender, admin));
+        int amount = body~load_coins();
+        throw_unless(402, balance - amount >= MIN_TON_BALANCE);
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x10, 6)
+            .store_slice(admin)
+            .store_coins(amount)
+            .store_uint(0, 107)
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; Accept any incoming tokens/TON (fees from shards)
+    ;; Just accumulate
+}
+
+int get_ton_balance() method_id {
+    [int b, _] = get_balance();
+    return b;
+}

@@ -1,0 +1,140 @@
+;; UEP VaultFactory - Deploy Vault + UEP Master for any Jetton
+;; Creates uXXX automatically (uUSDT, uNOT, uTON, etc.)
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::create_wrapped = 0x60;
+const op::update_codes = 0x61;
+
+;; Storage: admin | vault_code | master_code | shard_code | wrapped_count | wrapped_dict
+(slice, cell, cell, cell, int, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_ref(), ds~load_ref(), ds~load_ref(), ds~load_uint(32), ds~load_dict());
+}
+
+() save_storage(slice admin, cell vc, cell mc, cell sc, int cnt, cell wrapped) impure inline {
+    set_data(begin_cell().store_slice(admin).store_ref(vc).store_ref(mc).store_ref(sc)
+        .store_uint(cnt, 32).store_dict(wrapped).end_cell());
+}
+
+cell calc_state_init(cell code, cell data) inline {
+    return begin_cell()
+        .store_uint(0, 1)   ;; split_depth
+        .store_uint(0, 1)   ;; special
+        .store_uint(1, 1)   ;; code present
+        .store_uint(1, 1)   ;; data present
+        .store_uint(0, 1)   ;; library
+        .store_ref(code)
+        .store_ref(data)
+    .end_cell();
+}
+
+slice calc_address(int wc, cell state_init) inline {
+    return begin_cell().store_uint(4, 3).store_int(wc, 8)
+        .store_uint(cell_hash(state_init), 256).end_cell().begin_parse();
+}
+
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (in_msg_body.slice_empty?()) { return (); }
+    int op = in_msg_body~load_uint(32);
+    
+    (slice admin, cell vault_code, cell master_code, cell shard_code, int cnt, cell wrapped) = load_storage();
+    
+    ;; Create wrapped token: jetton_master → Vault + uXXX Master
+    if (op == op::create_wrapped) {
+        int query_id = in_msg_body~load_uint(64);
+        slice jetton_master = in_msg_body~load_msg_addr();
+        slice name = in_msg_body~load_ref().begin_parse();  ;; "USDT" → "uUSDT"
+        
+        ;; Check not already wrapped
+        int key = slice_hash(jetton_master);
+        (_, int exists) = wrapped.udict_get?(256, key);
+        throw_if(409, exists);
+        
+        ;; Default config for ShardV8
+        cell config = begin_cell()
+            .store_uint(5, 16).store_uint(10, 16).store_uint(5, 16).store_uint(80, 16)
+            .store_uint(50, 16).store_uint(30, 16).store_uint(50, 16).store_uint(10, 16).store_uint(50, 16)
+        .end_cell();
+        
+        ;; 1. Deploy UEP Master for uXXX
+        ;; UepMaster storage: admin | supply:120 | shard_code | config
+        cell master_data = begin_cell()
+            .store_slice(sender)   ;; admin
+            .store_uint(0, 120)    ;; total_supply
+            .store_ref(shard_code)
+            .store_ref(config)
+        .end_cell();
+        
+        cell master_init = calc_state_init(master_code, master_data);
+        slice master_addr = calc_address(0, master_init);
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(master_addr)
+            .store_coins(100000000)  ;; 0.1 TON
+            .store_uint(0, 1 + 4 + 4 + 64 + 32)  ;; extra currency, ihr, fwd, created_lt, created_at
+            .store_uint(1, 1)   ;; state_init present
+            .store_uint(1, 1)   ;; state_init in ref
+            .store_ref(master_init)
+            .store_uint(0, 1)   ;; body in place
+            .store_uint(0, 32)  ;; empty body
+        .end_cell(), 1);
+        
+        ;; 2. Deploy Vault with correct master_addr
+        cell vault_data2 = begin_cell()
+            .store_slice(sender)  ;; admin
+            .store_uint(0, 2)  ;; jetton_wallet (set later)
+            .store_slice(master_addr)  ;; uep_master - NOW CORRECT
+            .store_uint(0, 120)  ;; total_deposited
+        .end_cell();
+        
+        cell vault_init2 = calc_state_init(vault_code, vault_data2);
+        slice vault_addr2 = calc_address(0, vault_init2);
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(vault_addr2)
+            .store_coins(50000000)  ;; 0.05 TON
+            .store_uint(0, 1 + 4 + 4 + 64 + 32)
+            .store_uint(1, 1).store_uint(1, 1)
+            .store_ref(vault_init2)
+            .store_uint(0, 1)
+            .store_uint(0, 32)
+        .end_cell(), 1);
+        
+        ;; Save mapping: jetton_master → (vault, uep_master)
+        wrapped = wrapped.udict_set_builder(256, key, begin_cell()
+            .store_slice(vault_addr2).store_slice(master_addr));
+        
+        save_storage(admin, vault_code, master_code, shard_code, cnt + 1, wrapped);
+        return ();
+    }
+    
+    ;; Admin: update contract codes
+    if (op == op::update_codes) {
+        throw_unless(401, equal_slices(sender, admin));
+        cell new_vault = in_msg_body~load_ref();
+        cell new_master = in_msg_body~load_ref();
+        cell new_shard = in_msg_body~load_ref();
+        save_storage(admin, new_vault, new_master, new_shard, cnt, wrapped);
+        return ();
+    }
+}
+
+;; Getters
+int get_wrapped_count() method_id {
+    (_, _, _, _, int cnt, _) = load_storage();
+    return cnt;
+}
+
+(slice, slice) get_wrapped(slice jetton_master) method_id {
+    (_, _, _, _, _, cell wrapped) = load_storage();
+    (slice d, int f) = wrapped.udict_get?(256, slice_hash(jetton_master));
+    throw_unless(404, f);
+    return (d~load_msg_addr(), d~load_msg_addr());  ;; (vault, uep_master)
+}

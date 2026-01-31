@@ -1,0 +1,126 @@
+;; UEP-1 NFT Master with Rental
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::mint = 0x5;
+const op::gasless_rent = 0x43;
+const op::internal_credit = 0x10;
+
+;; Storage: admin, next_nft_id, shard_code, meta, payment_token
+(slice, int, cell, cell, slice) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(64), ds~load_ref(), ds~load_ref(), ds~load_msg_addr());
+}
+
+() save_storage(slice admin, int next_id, cell shard_code, cell meta, slice payment_token) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin).store_uint(next_id, 64)
+        .store_ref(shard_code).store_ref(meta).store_slice(payment_token).end_cell());
+}
+
+int nft_to_shard(int nft_id) inline { return nft_id % 16; }
+
+cell make_shard_state(cell shard_code, slice master, int shard_id) inline {
+    return begin_cell()
+        .store_uint(0, 2).store_dict(shard_code)
+        .store_dict(begin_cell().store_slice(master).store_uint(shard_id, 4).store_dict(new_dict()).end_cell())
+        .store_uint(0, 1).end_cell();
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice admin, int next_id, cell shard_code, cell meta, slice payment_token) = load_storage();
+    
+    ;; MINT NFT
+    if (op == op::mint) {
+        throw_unless(401, equal_slices(sender, admin));
+        slice to = body~load_msg_addr();
+        
+        int nft_id = next_id;
+        int shard_id = nft_to_shard(nft_id);
+        cell state = make_shard_state(shard_code, my_address(), shard_id);
+        
+        ;; Create NFT in shard with owner=to, no renter
+        cell nft_data = begin_cell()
+            .store_slice(to)  ;; owner
+            .store_uint(0, 2) ;; renter = null
+            .store_uint(0, 32) ;; rent_until
+            .store_uint(0, 64) ;; rent_price
+            .store_uint(0, 120) ;; rent_balance
+            .end_cell();
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6)
+            .store_uint(4, 3).store_uint(0, 8).store_uint(cell_hash(state), 256)
+            .store_coins(50000000)
+            .store_uint(4 + 2 + 1, 108).store_ref(state)
+            .store_ref(begin_cell()
+                .store_uint(0x50, 32).store_uint(query_id, 64) ;; op::create_nft
+                .store_uint(nft_id, 64).store_ref(nft_data)
+                .end_cell())
+            .end_cell(), 1);
+        
+        save_storage(admin, next_id + 1, shard_code, meta, payment_token);
+        return ();
+    }
+    
+    ;; GASLESS RENT (from GasStation)
+    if (op == op::gasless_rent) {
+        cell inner = body~load_ref();
+        slice is = inner.begin_parse();
+        slice gas_station = is~load_msg_addr();
+        slice from = is~load_msg_addr();
+        int nft_id = is~load_uint(64);
+        int days = is~load_uint(16);
+        int fee = is~load_coins();
+        
+        int shard_id = nft_to_shard(nft_id);
+        cell state = make_shard_state(shard_code, my_address(), shard_id);
+        
+        ;; Route to NFT shard
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6)
+            .store_uint(4, 3).store_uint(0, 8).store_uint(cell_hash(state), 256)
+            .store_coins(msg_value - 5000000)
+            .store_uint(4 + 2 + 1, 108).store_ref(state)
+            .store_ref(begin_cell()
+                .store_uint(op::gasless_rent, 32).store_uint(query_id, 64)
+                .store_slice(gas_station).store_slice(from)
+                .store_uint(nft_id, 64).store_uint(days, 16).store_coins(fee)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; INTERNAL CREDIT (route to payment token)
+    if (op == op::internal_credit) {
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(payment_token).store_coins(msg_value - 5000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(op::internal_credit, 32).store_uint(query_id, 64)
+                .store_slice(to).store_coins(amount)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+int get_next_nft_id() method_id {
+    (_, int next_id, _, _, _) = load_storage();
+    return next_id;
+}

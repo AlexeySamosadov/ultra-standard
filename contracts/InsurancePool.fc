@@ -1,0 +1,182 @@
+;; UEP Insurance Pool - Covers defaults, earns from fees
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::stake = 0xa0;
+const op::unstake = 0xa1;
+const op::claim_yield = 0xa2;
+const op::cover_default = 0xa3;
+const op::add_fees = 0xa4;
+
+;; Storage: admin, token, total_staked, total_fees, 
+;;          stakers{user_hash -> amount, last_claim_fees}
+(slice, slice, int, int, cell) load_data() inline {
+    slice ds = get_data().begin_parse();
+    return (
+        ds~load_msg_addr(),
+        ds~load_msg_addr(),
+        ds~load_uint(120),
+        ds~load_uint(120),
+        ds~load_dict()
+    );
+}
+
+() save_data(slice admin, slice token, int staked, int fees, cell stakers) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_slice(token)
+        .store_uint(staked, 120)
+        .store_uint(fees, 120)
+        .store_dict(stakers)
+        .end_cell());
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice admin, slice token, int staked, int fees, cell stakers) = load_data();
+    
+    ;; STAKE (add to insurance pool)
+    if (op == op::stake) {
+        int amount = body~load_coins();
+        int key = addr_hash(sender);
+        
+        (slice data, int found) = stakers.udict_get?(256, key);
+        int existing = 0;
+        if (found) { existing = data~load_uint(120); }
+        
+        stakers~udict_set_builder(256, key, begin_cell()
+            .store_uint(existing + amount, 120)
+            .store_uint(fees, 120));  ;; snapshot fees at stake time
+        
+        save_data(admin, token, staked + amount, fees, stakers);
+        return ();
+    }
+    
+    ;; UNSTAKE (remove from pool)
+    if (op == op::unstake) {
+        int amount = body~load_coins();
+        int key = addr_hash(sender);
+        
+        (slice data, int found) = stakers.udict_get?(256, key);
+        throw_unless(401, found);
+        
+        int user_staked = data~load_uint(120);
+        throw_unless(402, amount <= user_staked);
+        
+        int new_staked = user_staked - amount;
+        if (new_staked == 0) {
+            stakers~udict_delete?(256, key);
+        } else {
+            stakers~udict_set_builder(256, key, begin_cell()
+                .store_uint(new_staked, 120)
+                .store_uint(fees, 120));
+        }
+        
+        save_data(admin, token, staked - amount, fees, stakers);
+        
+        ;; Return tokens
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)
+                .store_slice(sender).store_coins(amount)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; CLAIM YIELD (get share of fees)
+    if (op == op::claim_yield) {
+        int key = addr_hash(sender);
+        
+        (slice data, int found) = stakers.udict_get?(256, key);
+        throw_unless(410, found);
+        
+        int user_staked = data~load_uint(120);
+        int last_fees = data~load_uint(120);
+        
+        ;; Calculate yield: (fees - last_fees) * user_staked / total_staked
+        int new_fees = fees - last_fees;
+        int yield = muldiv(new_fees, user_staked, staked);
+        
+        throw_unless(411, yield > 0);
+        
+        ;; Update last_claim
+        stakers~udict_set_builder(256, key, begin_cell()
+            .store_uint(user_staked, 120)
+            .store_uint(fees, 120));
+        
+        save_data(admin, token, staked, fees, stakers);
+        
+        ;; Send yield
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)
+                .store_slice(sender).store_coins(yield)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; ADD FEES (from CreditPool - 0.5% of each loan)
+    if (op == op::add_fees) {
+        int amount = body~load_coins();
+        save_data(admin, token, staked, fees + amount, stakers);
+        return ();
+    }
+    
+    ;; COVER DEFAULT (CreditPool requests coverage)
+    if (op == op::cover_default) {
+        int amount = body~load_coins();
+        slice recipient = body~load_msg_addr();
+        
+        int covered = min(amount, staked);
+        save_data(admin, token, staked - covered, fees, stakers);
+        
+        ;; Send coverage
+        if (covered > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(query_id, 64)
+                    .store_slice(recipient).store_coins(covered)
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+(int, int) get_pool_info() method_id {
+    (_, _, int staked, int fees, _) = load_data();
+    return (staked, fees);
+}
+
+(int, int) get_staker_info(slice user) method_id {
+    (_, _, int staked, int fees, cell stakers) = load_data();
+    (slice data, int found) = stakers.udict_get?(256, addr_hash(user));
+    if (~ found) { return (0, 0); }
+    int user_staked = data~load_uint(120);
+    int last_fees = data~load_uint(120);
+    int pending_yield = muldiv(fees - last_fees, user_staked, staked);
+    return (user_staked, pending_yield);
+}

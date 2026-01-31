@@ -1,0 +1,147 @@
+;; UEP-1 Gasless AMM - swap between UEP-1 tokens
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::gasless_swap = 0x30;
+const op::add_liquidity = 0x31;
+const op::withdraw = 0x32;
+const op::credit = 0x33;
+
+int calc_out(int amt_in, int res_in, int res_out) inline {
+    return muldiv(amt_in * 997, res_out, res_in * 1000 + amt_in * 997);
+}
+
+;; Storage: owner, token_a, token_b, reserve_a, reserve_b
+(slice, slice, slice, int, int) load_data() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_msg_addr(), ds~load_msg_addr(), 
+            ds~load_uint(120), ds~load_uint(120));
+}
+
+() save_data(slice owner, slice token_a, slice token_b, int res_a, int res_b) impure inline {
+    set_data(begin_cell()
+        .store_slice(owner).store_slice(token_a).store_slice(token_b)
+        .store_uint(res_a, 120).store_uint(res_b, 120).end_cell());
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    body~load_uint(64); ;; query_id
+    
+    (slice owner, slice token_a, slice token_b, int res_a, int res_b) = load_data();
+    
+    ;; GASLESS SWAP from GasStation via TokenMaster
+    ;; Format: op | query_id | ref{gas_station, from, to_user, amount_in, fee, a_to_b}
+    if (op == op::gasless_swap) {
+        cell inner = body~load_ref();
+        slice data = inner.begin_parse();
+        slice gas_station = data~load_msg_addr();
+        slice from = data~load_msg_addr();
+        slice to_user = data~load_msg_addr();
+        int amount_in = data~load_coins();
+        int fee = data~load_coins();
+        int a_to_b = data~load_uint(1);
+        
+        ;; Calc swap
+        int amount_out = a_to_b 
+            ? calc_out(amount_in, res_a, res_b)
+            : calc_out(amount_in, res_b, res_a);
+        
+        ;; Update reserves
+        if (a_to_b) {
+            save_data(owner, token_a, token_b, res_a + amount_in, res_b - amount_out);
+        } else {
+            save_data(owner, token_a, token_b, res_a - amount_out, res_b + amount_in);
+        }
+        
+        ;; Send output token to user via TokenMaster
+        slice out_token = a_to_b ? token_b : token_a;
+        cell transfer = begin_cell()
+            .store_slice(my_address())  ;; from (AMM)
+            .store_slice(to_user)       ;; to
+            .store_coins(amount_out)    ;; amount
+            .end_cell();
+        
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(out_token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32)  ;; op::transfer from AMM
+                .store_uint(0, 64)
+                .store_ref(transfer)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+    
+    ;; CREDIT - receive tokens (from Shard after transfer to AMM)
+    if (op == op::credit) {
+        ;; Just accept - reserves updated by add_liquidity
+        return ();
+    }
+    
+    ;; ADD LIQUIDITY (owner only)
+    if (op == op::add_liquidity) {
+        throw_unless(100, equal_slices(sender, owner));
+        int add_a = body~load_coins();
+        int add_b = body~load_coins();
+        save_data(owner, token_a, token_b, res_a + add_a, res_b + add_b);
+        return ();
+    }
+    
+    ;; WITHDRAW (owner only)  
+    if (op == op::withdraw) {
+        throw_unless(101, equal_slices(sender, owner));
+        int amt_a = body~load_coins();
+        int amt_b = body~load_coins();
+        
+        save_data(owner, token_a, token_b, res_a - amt_a, res_b - amt_b);
+        
+        ;; Send token A
+        if (amt_a) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token_a).store_coins(30000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)
+                    .store_ref(begin_cell()
+                        .store_slice(my_address()).store_slice(owner).store_coins(amt_a)
+                        .end_cell())
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        ;; Send token B
+        if (amt_b) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token_b).store_coins(30000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)
+                    .store_ref(begin_cell()
+                        .store_slice(my_address()).store_slice(owner).store_coins(amt_b)
+                        .end_cell())
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+(int, int) get_reserves() method_id {
+    (_, _, _, int a, int b) = load_data();
+    return (a, b);
+}
+
+int get_amount_out(int amt_in, int a_to_b) method_id {
+    (_, _, _, int a, int b) = load_data();
+    return a_to_b ? calc_out(amt_in, a, b) : calc_out(amt_in, b, a);
+}

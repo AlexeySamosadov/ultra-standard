@@ -1,0 +1,249 @@
+;; UEP-1 Shard v4 - Full Banking: balance + credit + loans + delegation
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::transfer = 0x1;
+const op::gasless_transfer = 0x20;
+const op::internal_credit = 0x10;
+const op::borrow = 0x82;
+const op::repay = 0x83;
+const op::delegate = 0x92;
+const op::undelegate = 0x93;
+
+int get_shard_for_addr(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252;
+}
+
+;; Storage: master, shard_id, pool_balance, total_borrowed, users{}
+(slice, int, int, int, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(4), ds~load_uint(120), ds~load_uint(120), ds~load_dict());
+}
+
+() save_storage(slice master, int shard_id, int pool, int borrowed, cell users) impure inline {
+    set_data(begin_cell()
+        .store_slice(master).store_uint(shard_id, 4)
+        .store_uint(pool, 120).store_uint(borrowed, 120)
+        .store_dict(users).end_cell());
+}
+
+int addr_key(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; User data: balance:120 | score:16 | first_tx:32 | volume:64 | defaults:8 | loan:64 | loan_due:32 | ref{delegation}
+(int, int, int, int, int, int, int, slice, int) load_user(cell users, slice addr) inline {
+    (slice data, int found) = users.udict_get?(256, addr_key(addr));
+    if (~ found) { 
+        return (0, 500, now(), 0, 0, 0, 0, begin_cell().store_uint(0,2).end_cell().begin_parse(), 0); 
+    }
+    int balance = data~load_uint(120);
+    int score = data~load_uint(16);
+    int first_tx = data~load_uint(32);
+    int volume = data~load_uint(64);
+    int defaults = data~load_uint(8);
+    int loan = data~load_uint(64);
+    int loan_due = data~load_uint(32);
+    cell del_cell = data~load_ref();
+    slice del = del_cell.begin_parse();
+    slice del_to = del~load_msg_addr();
+    int del_amount = del~load_uint(64);
+    return (balance, score, first_tx, volume, defaults, loan, loan_due, del_to, del_amount);
+}
+
+cell save_user(cell users, slice addr, int balance, int score, int first_tx, int volume, int defaults, int loan, int loan_due, slice del_to, int del_amount) inline {
+    return users.udict_set_builder(256, addr_key(addr), begin_cell()
+        .store_uint(balance, 120)
+        .store_uint(min(score, 1000), 16)
+        .store_uint(first_tx, 32)
+        .store_uint(volume, 64)
+        .store_uint(defaults, 8)
+        .store_uint(loan, 64)
+        .store_uint(loan_due, 32)
+        .store_ref(begin_cell().store_slice(del_to).store_uint(del_amount, 64).end_cell()));
+}
+
+int max_loan(int score) inline {
+    if (score < 300) { return 0; }
+    if (score < 500) { return 10000000000; }
+    if (score < 700) { return 100000000000; }
+    if (score < 900) { return 1000000000000; }
+    return 10000000000000;
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+    
+    if (body.slice_empty?()) { return (); }
+    
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+    
+    (slice master, int shard_id, int pool, int borrowed, cell users) = load_storage();
+    
+    ;; TRANSFER
+    if (op == op::transfer) {
+        int amount = body~load_coins();
+        slice to = body~load_msg_addr();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, slice dt, int da) = load_user(users, sender);
+        throw_unless(100, bal >= amount);
+        
+        users = save_user(users, sender, bal - amount, score + 1, first_tx, vol + amount, def, loan, due, dt, da);
+        
+        int to_shard = get_shard_for_addr(to);
+        if (to_shard == shard_id) {
+            (int tb, int ts, int tf, int tv, int td, int tl, int tdu, slice tdt, int tda) = load_user(users, to);
+            users = save_user(users, to, tb + amount, ts, tf, tv, td, tl, tdu, tdt, tda);
+        } else {
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(master).store_coins(20000000).store_uint(0, 107)
+                .store_uint(op::internal_credit, 32).store_uint(query_id, 64)
+                .store_slice(to).store_coins(amount)
+                .end_cell(), 1);
+        }
+        save_storage(master, shard_id, pool, borrowed, users);
+        return ();
+    }
+    
+    ;; INTERNAL CREDIT (cross-shard)
+    if (op == op::internal_credit) {
+        throw_unless(103, equal_slices(sender, master));
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        
+        (int tb, int ts, int tf, int tv, int td, int tl, int tdu, slice tdt, int tda) = load_user(users, to);
+        users = save_user(users, to, tb + amount, ts, tf, tv, td, tl, tdu, tdt, tda);
+        save_storage(master, shard_id, pool, borrowed, users);
+        return ();
+    }
+    
+    ;; GASLESS TRANSFER
+    if (op == op::gasless_transfer) {
+        throw_unless(103, equal_slices(sender, master));
+        slice gs = body~load_msg_addr();
+        slice from = body~load_msg_addr();
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        int fee = body~load_coins();
+        
+        throw_unless(102, get_shard_for_addr(from) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, slice dt, int da) = load_user(users, from);
+        throw_unless(100, bal >= amount + fee);
+        
+        users = save_user(users, from, bal - amount - fee, score + 1, first_tx, vol + amount, def, loan, due, dt, da);
+        
+        ;; Credit fee to gas_station
+        int gs_shard = get_shard_for_addr(gs);
+        if (gs_shard == shard_id) {
+            (int gb, int gsc, int gf, int gv, int gd, int gl, int gdu, slice gdt, int gda) = load_user(users, gs);
+            users = save_user(users, gs, gb + fee, gsc, gf, gv, gd, gl, gdu, gdt, gda);
+        } else {
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(master).store_coins(10000000).store_uint(0, 107)
+                .store_uint(op::internal_credit, 32).store_uint(0, 64)
+                .store_slice(gs).store_coins(fee).end_cell(), 1);
+        }
+        
+        ;; Credit to recipient
+        int to_shard = get_shard_for_addr(to);
+        if (to_shard == shard_id) {
+            (int tb, int ts, int tf, int tv, int td, int tl, int tdu, slice tdt, int tda) = load_user(users, to);
+            users = save_user(users, to, tb + amount, ts, tf, tv, td, tl, tdu, tdt, tda);
+        } else {
+            send_raw_message(begin_cell()
+                .store_uint(0x10, 6).store_slice(master).store_coins(10000000).store_uint(0, 107)
+                .store_uint(op::internal_credit, 32).store_uint(0, 64)
+                .store_slice(to).store_coins(amount).end_cell(), 1);
+        }
+        
+        save_storage(master, shard_id, pool, borrowed, users);
+        return ();
+    }
+    
+    ;; BORROW (undercollateralized)
+    if (op == op::borrow) {
+        int amount = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, slice dt, int da) = load_user(users, sender);
+        
+        int limit = max_loan(score);
+        throw_unless(200, limit > 0);
+        throw_unless(201, loan + amount <= limit);
+        throw_unless(202, amount <= pool - borrowed);
+        
+        ;; 0.5% fee
+        int fee = amount / 200;
+        int receive = amount - fee;
+        
+        users = save_user(users, sender, bal + receive, score, first_tx, vol, def, loan + amount, now() + 2592000, dt, da);
+        save_storage(master, shard_id, pool + fee, borrowed + amount, users);
+        return ();
+    }
+    
+    ;; REPAY
+    if (op == op::repay) {
+        int amount = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, slice dt, int da) = load_user(users, sender);
+        throw_unless(210, loan > 0);
+        throw_unless(211, bal >= amount);
+        
+        int repay = min(amount, loan);
+        int new_loan = loan - repay;
+        int new_score = (new_loan == 0) ? score + 20 : score;  ;; +20 for full repay
+        
+        users = save_user(users, sender, bal - repay, new_score, first_tx, vol, def, new_loan, (new_loan > 0) ? due : 0, dt, da);
+        save_storage(master, shard_id, pool, borrowed - repay, users);
+        return ();
+    }
+    
+    ;; DELEGATE (lend score to friend)
+    if (op == op::delegate) {
+        slice to = body~load_msg_addr();
+        int amount = body~load_coins();
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, _, _) = load_user(users, sender);
+        throw_unless(220, score >= 700);
+        throw_unless(221, loan == 0);  ;; can't delegate if has loan
+        
+        users = save_user(users, sender, bal, score, first_tx, vol, def, loan, due, to, amount);
+        save_storage(master, shard_id, pool, borrowed, users);
+        return ();
+    }
+    
+    ;; UNDELEGATE
+    if (op == op::undelegate) {
+        throw_unless(102, get_shard_for_addr(sender) == shard_id);
+        
+        (int bal, int score, int first_tx, int vol, int def, int loan, int due, slice dt, int da) = load_user(users, sender);
+        slice null_addr = begin_cell().store_uint(0, 2).end_cell().begin_parse();
+        
+        users = save_user(users, sender, bal, score, first_tx, vol, def, loan, due, null_addr, 0);
+        save_storage(master, shard_id, pool, borrowed, users);
+        return ();
+    }
+    
+    throw(0xffff);
+}
+
+;; Get ALL user data in one call
+(int, int, int, int, int, int, int, int) get_user_data(slice addr) method_id {
+    (_, int shard_id, _, _, cell users) = load_storage();
+    if (get_shard_for_addr(addr) != shard_id) { return (0, 0, 0, 0, 0, 0, 0, 0); }
+    (int bal, int score, int first_tx, int vol, int def, int loan, int due, _, int da) = load_user(users, addr);
+    return (bal, score, first_tx, vol, def, loan, due, max_loan(score));
+}
+
+(int, int) get_pool_stats() method_id {
+    (_, _, int pool, int borrowed, _) = load_storage();
+    return (pool, borrowed);
+}
