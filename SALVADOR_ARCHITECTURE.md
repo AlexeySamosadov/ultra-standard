@@ -3,8 +3,63 @@
 ## Overview
 
 Кредитная система для Сальвадора, использующая:
-- **Lightning Network** — для ввода/вывода нативного BTC
-- **TON Blockchain (UEP Standard)** — для кредитной логики
+- **Lightning Network** — для ввода/вывода нативного BTC (UX layer)
+- **TON Blockchain (UEP Standard)** — для всей логики (execution layer)
+
+## Core Concept: "Lightning UX, TON Engine"
+
+Пользователь видит только Lightning — привычный интерфейс для Сальвадора.
+Вся логика работает на TON — быстро, дёшево, с полным функционалом UEP.
+Получатель может быть ЛЮБОЙ Lightning кошелёк — не обязательно наш app.
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    USER EXPERIENCE                              │
+│                                                                 │
+│   "Отправляю Bitcoin"           "Получаю Bitcoin"              │
+│         ↓                              ↑                        │
+│   Lightning Invoice              Lightning Payment              │
+│         ↓                              ↑                        │
+├─────────────────────────────────────────────────────────────────┤
+│                    UNDER THE HOOD                               │
+│                                                                 │
+│   ┌─────────┐    ┌─────────────┐    ┌─────────┐                │
+│   │ Bridge  │───▶│  TON UEP    │───▶│ Bridge  │                │
+│   │   IN    │    │             │    │   OUT   │                │
+│   └─────────┘    │  • uBTC     │    └────┬────┘                │
+│                  │  • Credit   │         │                      │
+│                  │  • Scores   │         ▼                      │
+│                  │  • Collect  │    ANY Lightning               │
+│                  └─────────────┘    wallet (Chivo,              │
+│                                     Muun, Phoenix)              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Key Benefits
+
+| Aspect | Benefit |
+|--------|---------|
+| **UX** | Users see only Lightning — familiar in El Salvador |
+| **Speed** | TON ~5 sec (not 10 min Bitcoin on-chain) |
+| **Fees** | TON ~$0.01 + Lightning ~$0.001 |
+| **Compatibility** | Recipient needs ANY Lightning wallet, not our app |
+| **Features** | Full UEP: credits, collectors, ROI scoring, governance |
+| **Scale** | TON sharding = millions of users |
+
+### Example: Send to non-app user
+
+```
+Alice (our app) → Bob (Chivo wallet, NOT our app)
+
+1. Alice: "Send 0.001 BTC to Bob" (enters Lightning address)
+2. App: burns 0.001 uBTC on TON
+3. Bridge: detects burn event
+4. Bridge: pays 0.001 BTC to Bob's Lightning address
+5. Bob: receives BTC in Chivo (knows nothing about TON)
+
+Time: ~10 seconds
+Fee: ~$0.02
+```
 
 ```
 ┌────────────────────────────────────────────────────────┐

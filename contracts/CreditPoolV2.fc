@@ -1,0 +1,447 @@
+;; UEP Credit Pool V2 - BTC Loans with USD-Denominated Limits
+;; Requires external oracle for BTC/USD price feed
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+const op::deposit = 0x80;
+const op::withdraw = 0x81;
+const op::borrow = 0x82;
+const op::repay = 0x83;
+const op::liquidate = 0x84;
+const op::add_collateral = 0x85;
+const op::set_oracle = 0x96;
+const op::update_price = 0xb2;  ;; called by oracle
+
+;; Price staleness threshold: 1 hour = 3600 seconds
+const PRICE_MAX_AGE = 3600;
+
+;; Liquidation threshold: 120% (stored as 120)
+const LIQUIDATION_RATIO = 120;
+
+;; USD multiplier for score-based limits (e.g., 20 = 0.2x score in cents)
+;; score=500, multiplier=20 -> 500 * 20 = $100.00 (in cents: 10000)
+const SCORE_MULTIPLIER = 20;
+
+;; Storage: admin, token, total_deposits, total_borrowed, insurance_pool,
+;;          loans{user_hash -> loan_data}, credit_registry, oracle_address,
+;;          btc_price (USD cents per BTC), price_timestamp
+(slice, slice, int, int, int, cell, slice, slice, int, int) load_data() inline {
+    slice ds = get_data().begin_parse();
+    return (
+        ds~load_msg_addr(),   ;; admin
+        ds~load_msg_addr(),   ;; token (BTC or wrapped BTC)
+        ds~load_uint(120),    ;; total_deposits (in satoshi)
+        ds~load_uint(120),    ;; total_borrowed (in satoshi)
+        ds~load_uint(120),    ;; insurance_pool (in satoshi)
+        ds~load_dict(),       ;; loans {user_hash -> amount_sat:120, due_date:32, collateral_sat:120, debt_usd:64}
+        ds~load_msg_addr(),   ;; credit_registry
+        ds~load_msg_addr(),   ;; oracle_address
+        ds~load_uint(64),     ;; btc_price (USD cents per 1 BTC, e.g., 6000000 = $60,000)
+        ds~load_uint(32)      ;; price_timestamp
+    );
+}
+
+() save_data(slice admin, slice token, int deposits, int borrowed, int insurance,
+             cell loans, slice registry, slice oracle, int btc_price, int price_ts) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_slice(token)
+        .store_uint(deposits, 120)
+        .store_uint(borrowed, 120)
+        .store_uint(insurance, 120)
+        .store_dict(loans)
+        .store_slice(registry)
+        .store_slice(oracle)
+        .store_uint(btc_price, 64)
+        .store_uint(price_ts, 32)
+        .end_cell());
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; Check if oracle price is fresh (not stale)
+int is_price_valid(int price_ts) inline {
+    return (now() - price_ts) <= PRICE_MAX_AGE;
+}
+
+;; Max loan in USD cents based on score
+;; score * SCORE_MULTIPLIER = max USD cents
+;; Example: score=500, multiplier=20 -> 10000 cents = $100
+int max_loan_usd_for_score(int score) inline {
+    if (score < 300) { return 0; }
+    return score * SCORE_MULTIPLIER;  ;; USD cents
+}
+
+;; Convert USD cents to satoshi at current BTC price
+;; satoshi = usd_cents * 100_000_000 / btc_price_cents
+;; Example: $100 (10000 cents) at $60k (6000000 cents) = 10000 * 100000000 / 6000000 = 166666 sat
+int usd_to_satoshi(int usd_cents, int btc_price_cents) inline {
+    if (btc_price_cents == 0) { return 0; }
+    return muldiv(usd_cents, 100000000, btc_price_cents);
+}
+
+;; Convert satoshi to USD cents at current BTC price
+;; usd_cents = satoshi * btc_price_cents / 100_000_000
+int satoshi_to_usd(int satoshi, int btc_price_cents) inline {
+    return muldiv(satoshi, btc_price_cents, 100000000);
+}
+
+;; Loan structure:
+;; - amount_sat: loan amount in satoshi (120 bits)
+;; - due_date: timestamp (32 bits)
+;; - collateral_sat: collateral in satoshi (120 bits)
+;; - debt_usd: original debt in USD cents at borrow time (64 bits)
+(int, int, int, int) load_loan(cell loans, int key) inline {
+    (slice loan_data, int has_loan) = loans.udict_get?(256, key);
+    if (~ has_loan) { return (0, 0, 0, 0); }
+    return (
+        loan_data~load_uint(120),  ;; amount_sat
+        loan_data~load_uint(32),   ;; due_date
+        loan_data~load_uint(120),  ;; collateral_sat
+        loan_data~load_uint(64)    ;; debt_usd
+    );
+}
+
+cell save_loan(cell loans, int key, int amount_sat, int due_date, int collateral_sat, int debt_usd) inline {
+    return loans.udict_set_builder(256, key, begin_cell()
+        .store_uint(amount_sat, 120)
+        .store_uint(due_date, 32)
+        .store_uint(collateral_sat, 120)
+        .store_uint(debt_usd, 64));
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+
+    if (body.slice_empty?()) { return (); }
+
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+
+    (slice admin, slice token, int deposits, int borrowed, int insurance,
+     cell loans, slice registry, slice oracle, int btc_price, int price_ts) = load_data();
+
+    ;; SET ORACLE (admin only)
+    if (op == op::set_oracle) {
+        throw_unless(500, equal_slices(sender, admin));
+        slice new_oracle = body~load_msg_addr();
+        save_data(admin, token, deposits, borrowed, insurance, loans, registry, new_oracle, btc_price, price_ts);
+        return ();
+    }
+
+    ;; UPDATE PRICE (oracle only)
+    if (op == op::update_price) {
+        throw_unless(501, equal_slices(sender, oracle));
+        int new_price = body~load_uint(64);  ;; BTC price in USD cents
+        throw_unless(502, new_price > 0);
+        save_data(admin, token, deposits, borrowed, insurance, loans, registry, oracle, new_price, now());
+        return ();
+    }
+
+    ;; BORROW (undercollateralized based on score, USD-denominated limit)
+    ;; SECURITY: Only CreditRegistry can initiate borrows with verified scores
+    if (op == op::borrow) {
+        throw_unless(400, equal_slices(sender, registry));  ;; CRITICAL: verify sender is registry
+
+        ;; Require fresh price
+        throw_unless(503, is_price_valid(price_ts));
+
+        slice borrower = body~load_msg_addr();  ;; actual borrower from registry
+        int amount_sat = body~load_coins();     ;; requested BTC amount in satoshi
+        int score = body~load_uint(16);         ;; score from CreditRegistry
+        int collateral_sat = 0;
+        if (body.slice_bits() >= 120) {
+            collateral_sat = body~load_uint(120);  ;; optional collateral
+        }
+
+        ;; Calculate max loan in USD, then convert to satoshi
+        int max_usd = max_loan_usd_for_score(score);
+        throw_unless(401, max_usd > 0);
+
+        int max_sat = usd_to_satoshi(max_usd, btc_price);
+
+        ;; Check existing loan for BORROWER
+        int key = addr_hash(borrower);
+        (int existing_sat, int existing_due, int existing_collateral, int existing_debt_usd) = load_loan(loans, key);
+
+        ;; Total debt in USD (existing + new)
+        int new_debt_usd = satoshi_to_usd(amount_sat, btc_price);
+        int total_debt_usd = existing_debt_usd + new_debt_usd;
+
+        throw_unless(402, total_debt_usd <= max_usd);
+        throw_unless(403, amount_sat <= deposits - borrowed);
+
+        ;; 0.5% to insurance pool
+        int insurance_fee = amount_sat / 200;
+
+        ;; Create/update loan (due in 30 days)
+        loans = save_loan(loans, key,
+            existing_sat + amount_sat,
+            now() + 2592000,  ;; 30 days
+            existing_collateral + collateral_sat,
+            total_debt_usd);
+
+        save_data(admin, token, deposits, borrowed + amount_sat, insurance + insurance_fee,
+                  loans, registry, oracle, btc_price, price_ts);
+
+        ;; Send BTC to BORROWER via token master
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)  ;; route_credit
+                .store_slice(borrower).store_coins(amount_sat - insurance_fee)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+
+    ;; ADD COLLATERAL (user can add collateral to improve health ratio)
+    if (op == op::add_collateral) {
+        int collateral_sat = body~load_coins();
+        int key = addr_hash(sender);
+
+        (int amount_sat, int due_date, int existing_collateral, int debt_usd) = load_loan(loans, key);
+        throw_unless(440, amount_sat > 0);  ;; must have existing loan
+
+        loans = save_loan(loans, key, amount_sat, due_date, existing_collateral + collateral_sat, debt_usd);
+        save_data(admin, token, deposits + collateral_sat, borrowed, insurance,
+                  loans, registry, oracle, btc_price, price_ts);
+        return ();
+    }
+
+    ;; REPAY
+    if (op == op::repay) {
+        int amount_sat = body~load_coins();
+        int key = addr_hash(sender);
+
+        (int loan_sat, int due_date, int collateral_sat, int debt_usd) = load_loan(loans, key);
+        throw_unless(410, loan_sat > 0);
+
+        int repay_sat = min(amount_sat, loan_sat);
+        int new_loan_sat = loan_sat - repay_sat;
+
+        ;; Proportionally reduce USD debt
+        int repay_ratio = muldiv(repay_sat, 1000000, loan_sat);  ;; 6 decimal precision
+        int repay_usd = muldiv(debt_usd, repay_ratio, 1000000);
+        int new_debt_usd = debt_usd - repay_usd;
+
+        if (new_loan_sat == 0) {
+            loans~udict_delete?(256, key);
+
+            ;; Return collateral to user
+            if (collateral_sat > 0) {
+                send_raw_message(begin_cell()
+                    .store_uint(0x18, 6).store_slice(token).store_coins(20000000)
+                    .store_uint(1, 107)
+                    .store_ref(begin_cell()
+                        .store_uint(0x10, 32).store_uint(query_id, 64)
+                        .store_slice(sender).store_coins(collateral_sat)
+                        .end_cell())
+                    .end_cell(), 1);
+            }
+
+            ;; Notify registry: successful repay, score +20
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(registry).store_coins(10000000)
+                .store_uint(0, 107)
+                .store_uint(0x90, 32).store_uint(0, 64)  ;; op::add_score
+                .store_slice(sender).store_uint(20, 16)
+                .end_cell(), 1);
+        } else {
+            loans = save_loan(loans, key, new_loan_sat, due_date, collateral_sat, new_debt_usd);
+        }
+
+        save_data(admin, token, deposits, borrowed - repay_sat, insurance,
+                  loans, registry, oracle, btc_price, price_ts);
+        return ();
+    }
+
+    ;; LIQUIDATE (anyone can call if loan is undercollateralized OR overdue)
+    ;; Liquidation condition: collateral_usd < debt_usd * 1.2 (120%)
+    if (op == op::liquidate) {
+        ;; Require fresh price for liquidation
+        throw_unless(503, is_price_valid(price_ts));
+
+        slice borrower = body~load_msg_addr();
+        int key = addr_hash(borrower);
+
+        (int loan_sat, int due_date, int collateral_sat, int debt_usd) = load_loan(loans, key);
+        throw_unless(420, loan_sat > 0);
+
+        ;; Calculate collateral value in USD
+        int collateral_usd = satoshi_to_usd(collateral_sat, btc_price);
+
+        ;; Check liquidation conditions:
+        ;; 1. Overdue (past due date)
+        ;; 2. Undercollateralized (collateral < debt * 120%)
+        int is_overdue = now() > due_date;
+        int is_undercollateralized = collateral_usd * 100 < debt_usd * LIQUIDATION_RATIO;
+
+        throw_unless(421, is_overdue | is_undercollateralized);
+
+        ;; Cover from insurance pool
+        int covered = min(loan_sat, insurance);
+
+        ;; Remove loan
+        loans~udict_delete?(256, key);
+
+        save_data(admin, token, deposits - collateral_sat, borrowed - loan_sat, insurance - covered,
+                  loans, registry, oracle, btc_price, price_ts);
+
+        ;; Notify registry: default, score -200
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(registry).store_coins(10000000)
+            .store_uint(0, 107)
+            .store_uint(0x91, 32).store_uint(0, 64)  ;; op::sub_score
+            .store_slice(borrower).store_uint(200, 16)
+            .end_cell(), 1);
+
+        ;; Liquidator reward: 5% of collateral
+        int reward = collateral_sat / 20;
+        if (reward > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token).store_coins(20000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)
+                    .store_slice(sender).store_coins(reward)
+                    .end_cell())
+                .end_cell(), 1);
+        }
+
+        ;; Return remaining collateral to borrower (minus reward)
+        int remaining_collateral = collateral_sat - reward;
+        if (remaining_collateral > 0) {
+            send_raw_message(begin_cell()
+                .store_uint(0x18, 6).store_slice(token).store_coins(20000000)
+                .store_uint(1, 107)
+                .store_ref(begin_cell()
+                    .store_uint(0x10, 32).store_uint(0, 64)
+                    .store_slice(borrower).store_coins(remaining_collateral)
+                    .end_cell())
+                .end_cell(), 1);
+        }
+        return ();
+    }
+
+    ;; DEPOSIT (lenders add liquidity in BTC)
+    if (op == op::deposit) {
+        int amount_sat = body~load_coins();
+        save_data(admin, token, deposits + amount_sat, borrowed, insurance,
+                  loans, registry, oracle, btc_price, price_ts);
+        return ();
+    }
+
+    ;; WITHDRAW (lenders remove liquidity)
+    if (op == op::withdraw) {
+        int amount_sat = body~load_coins();
+        throw_unless(430, amount_sat <= deposits - borrowed);
+        save_data(admin, token, deposits - amount_sat, borrowed, insurance,
+                  loans, registry, oracle, btc_price, price_ts);
+
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(token).store_coins(30000000)
+            .store_uint(1, 107)
+            .store_ref(begin_cell()
+                .store_uint(0x10, 32).store_uint(query_id, 64)
+                .store_slice(sender).store_coins(amount_sat)
+                .end_cell())
+            .end_cell(), 1);
+        return ();
+    }
+
+    throw(0xffff);
+}
+
+;; ============ GETTERS ============
+
+;; Pool statistics in satoshi
+(int, int, int) get_pool_stats() method_id {
+    (_, _, int deposits, int borrowed, int insurance, _, _, _, _, _) = load_data();
+    return (deposits, borrowed, insurance);
+}
+
+;; Get loan details for user
+;; Returns: (amount_sat, due_date, collateral_sat, debt_usd)
+(int, int, int, int) get_loan(slice user) method_id {
+    (_, _, _, _, _, cell loans, _, _, _, _) = load_data();
+    return load_loan(loans, addr_hash(user));
+}
+
+;; Get max loan in USD cents for a given score
+int get_max_loan_usd(int score) method_id {
+    return max_loan_usd_for_score(score);
+}
+
+;; Get max loan in satoshi for a given score at current BTC price
+int get_max_loan_btc(int score) method_id {
+    (_, _, _, _, _, _, _, _, int btc_price, int price_ts) = load_data();
+    if (~ is_price_valid(price_ts)) { return 0; }
+    int max_usd = max_loan_usd_for_score(score);
+    return usd_to_satoshi(max_usd, btc_price);
+}
+
+;; Get current collateral ratio for a user (in percent, e.g., 150 = 150%)
+;; Returns 0 if no loan, -1 if price is stale
+int get_collateral_ratio(slice user) method_id {
+    (_, _, _, _, _, cell loans, _, _, int btc_price, int price_ts) = load_data();
+
+    if (~ is_price_valid(price_ts)) { return -1; }
+
+    (int amount_sat, int due_date, int collateral_sat, int debt_usd) = load_loan(loans, addr_hash(user));
+    if (amount_sat == 0) { return 0; }
+    if (debt_usd == 0) { return 0; }
+
+    int collateral_usd = satoshi_to_usd(collateral_sat, btc_price);
+    return muldiv(collateral_usd, 100, debt_usd);
+}
+
+;; Check if oracle price is valid (not stale)
+int is_oracle_valid() method_id {
+    (_, _, _, _, _, _, _, _, _, int price_ts) = load_data();
+    return is_price_valid(price_ts);
+}
+
+;; Get current BTC price and timestamp
+(int, int) get_btc_price() method_id {
+    (_, _, _, _, _, _, _, _, int btc_price, int price_ts) = load_data();
+    return (btc_price, price_ts);
+}
+
+;; Get oracle address
+slice get_oracle() method_id {
+    (_, _, _, _, _, _, _, slice oracle, _, _) = load_data();
+    return oracle;
+}
+
+;; Get liquidation threshold (120%)
+int get_liquidation_ratio() method_id {
+    return LIQUIDATION_RATIO;
+}
+
+;; Check if a loan is liquidatable
+;; Returns: 0 = not liquidatable, 1 = undercollateralized, 2 = overdue, 3 = both
+int is_liquidatable(slice user) method_id {
+    (_, _, _, _, _, cell loans, _, _, int btc_price, int price_ts) = load_data();
+
+    if (~ is_price_valid(price_ts)) { return 0; }
+
+    (int loan_sat, int due_date, int collateral_sat, int debt_usd) = load_loan(loans, addr_hash(user));
+    if (loan_sat == 0) { return 0; }
+
+    int collateral_usd = satoshi_to_usd(collateral_sat, btc_price);
+
+    int is_overdue = now() > due_date;
+    int is_undercollateralized = collateral_usd * 100 < debt_usd * LIQUIDATION_RATIO;
+
+    if (is_overdue & is_undercollateralized) { return 3; }
+    if (is_overdue) { return 2; }
+    if (is_undercollateralized) { return 1; }
+    return 0;
+}

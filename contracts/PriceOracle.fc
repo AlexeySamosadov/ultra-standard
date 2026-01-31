@@ -1,0 +1,319 @@
+;; PriceOracle - BTC/USD Price Feed for UEP Credit System
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+;; Operations
+const op::update_price = 0x70;
+const op::add_oracle = 0x71;
+const op::remove_oracle = 0x72;
+const op::set_admin = 0x73;
+
+;; Constants
+const STALENESS_THRESHOLD = 3600;  ;; 1 hour in seconds
+const MAX_DEVIATION_PCT = 10;      ;; 10% max price change per update
+const MIN_ORACLES_FOR_MEDIAN = 3;  ;; need 3+ oracles for median
+
+;; Storage: admin | price:64 | last_update:32 | oracles (dict: addr_hash -> price:64|timestamp:32)
+(slice, int, int, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    return (ds~load_msg_addr(), ds~load_uint(64), ds~load_uint(32), ds~load_dict());
+}
+
+() save_storage(slice admin, int price, int last_update, cell oracles) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_uint(price, 64)
+        .store_uint(last_update, 32)
+        .store_dict(oracles)
+    .end_cell());
+}
+
+int addr_hash(slice addr) inline {
+    return cell_hash(begin_cell().store_slice(addr).end_cell());
+}
+
+;; Oracle entry: price:64 | timestamp:32
+(int, int) load_oracle_data(cell oracles, int key) inline {
+    (slice data, int found) = oracles.udict_get?(256, key);
+    if (~ found) { return (0, 0); }
+    return (data~load_uint(64), data~load_uint(32));
+}
+
+cell save_oracle_data(cell oracles, int key, int price, int timestamp) inline {
+    return oracles.udict_set_builder(256, key, begin_cell()
+        .store_uint(price, 64)
+        .store_uint(timestamp, 32));
+}
+
+;; Check if oracle is authorized (entry exists)
+int is_oracle(cell oracles, slice addr) inline {
+    int key = addr_hash(addr);
+    (_, int found) = oracles.udict_get?(256, key);
+    return found;
+}
+
+;; Simple bubble sort for median calculation (works for small arrays)
+int sort_and_median(int v1, int v2, int v3) inline {
+    ;; Sort three values
+    int a = v1;
+    int b = v2;
+    int c = v3;
+
+    if (a > b) { int tmp = a; a = b; b = tmp; }
+    if (b > c) { int tmp = b; b = c; c = tmp; }
+    if (a > b) { int tmp = a; a = b; b = tmp; }
+
+    ;; Return median (middle value)
+    return b;
+}
+
+;; Calculate median price from oracles (collect up to 5 recent valid prices)
+(int, int) calc_median_price(cell oracles) inline {
+    int cnt = 0;
+    int p1 = 0;
+    int p2 = 0;
+    int p3 = 0;
+    int p4 = 0;
+    int p5 = 0;
+    int current_time = now();
+
+    ;; Iterate through oracles dict
+    int key = -1;
+    do {
+        (key, slice val, int found) = oracles.udict_get_next?(256, key);
+        if (found) {
+            int price = val~load_uint(64);
+            int ts = val~load_uint(32);
+
+            ;; Only count fresh prices (< 1 hour old)
+            if ((price > 0) & ((current_time - ts) < STALENESS_THRESHOLD)) {
+                cnt += 1;
+                if (cnt == 1) { p1 = price; }
+                if (cnt == 2) { p2 = price; }
+                if (cnt == 3) { p3 = price; }
+                if (cnt == 4) { p4 = price; }
+                if (cnt == 5) { p5 = price; }
+            }
+        }
+    } until (~ found);
+
+    ;; Need at least MIN_ORACLES_FOR_MEDIAN oracles
+    if (cnt < MIN_ORACLES_FOR_MEDIAN) {
+        return (0, cnt);
+    }
+
+    ;; Calculate median based on count
+    int median = 0;
+    if (cnt == 3) {
+        median = sort_and_median(p1, p2, p3);
+    }
+    if (cnt == 4) {
+        ;; For 4 values, take average of two middle values
+        ;; Sort: a <= b <= c <= d, median = (b + c) / 2
+        int a = p1; int b = p2; int c = p3; int d = p4;
+        if (a > b) { int t = a; a = b; b = t; }
+        if (c > d) { int t = c; c = d; d = t; }
+        if (a > c) { int t = a; a = c; c = t; }
+        if (b > d) { int t = b; b = d; d = t; }
+        if (b > c) { int t = b; b = c; c = t; }
+        median = (b + c) / 2;
+    }
+    if (cnt >= 5) {
+        ;; For 5+ values, use median of first 5
+        ;; Sort all 5 and take middle
+        int a = p1; int b = p2; int c = p3; int d = p4; int e = p5;
+        ;; Bubble sort
+        if (a > b) { int t = a; a = b; b = t; }
+        if (b > c) { int t = b; b = c; c = t; }
+        if (c > d) { int t = c; c = d; d = t; }
+        if (d > e) { int t = d; d = e; e = t; }
+        if (a > b) { int t = a; a = b; b = t; }
+        if (b > c) { int t = b; b = c; c = t; }
+        if (c > d) { int t = c; c = d; d = t; }
+        if (a > b) { int t = a; a = b; b = t; }
+        if (b > c) { int t = b; b = c; c = t; }
+        if (a > b) { int t = a; a = b; b = t; }
+        median = c;  ;; middle of 5
+    }
+
+    return (median, cnt);
+}
+
+;; Check price deviation (must be within MAX_DEVIATION_PCT)
+int check_deviation(int old_price, int new_price) inline {
+    if (old_price == 0) { return -1; }  ;; first price, allow any
+    int min_price = muldiv(old_price, 100 - MAX_DEVIATION_PCT, 100);
+    int max_price = muldiv(old_price, 100 + MAX_DEVIATION_PCT, 100);
+    return (new_price >= min_price) & (new_price <= max_price);
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice body) impure {
+    slice cs = in_msg_full.begin_parse();
+    if (cs~load_uint(4) & 1) { return (); }
+    slice sender = cs~load_msg_addr();
+
+    if (body.slice_empty?()) { return (); }
+
+    int op = body~load_uint(32);
+    int query_id = body~load_uint(64);
+
+    (slice admin, int price, int last_update, cell oracles) = load_storage();
+
+    ;; UPDATE PRICE (only authorized oracles)
+    if (op == op::update_price) {
+        throw_unless(401, is_oracle(oracles, sender));
+
+        int new_price = body~load_uint(64);
+        throw_unless(402, new_price > 0);
+
+        ;; Store this oracle's price report
+        int key = addr_hash(sender);
+        oracles = save_oracle_data(oracles, key, new_price, now());
+
+        ;; Calculate median from all oracles
+        (int median_price, int oracle_count) = calc_median_price(oracles);
+
+        ;; Only update consensus price if we have enough oracles
+        if (oracle_count >= MIN_ORACLES_FOR_MEDIAN) {
+            ;; Check deviation from current consensus price
+            throw_unless(403, check_deviation(price, median_price));
+
+            price = median_price;
+            last_update = now();
+        }
+
+        save_storage(admin, price, last_update, oracles);
+        return ();
+    }
+
+    ;; ADD ORACLE (admin only)
+    if (op == op::add_oracle) {
+        throw_unless(403, equal_slices(sender, admin));
+
+        slice oracle_addr = body~load_msg_addr();
+        int key = addr_hash(oracle_addr);
+
+        ;; Initialize oracle entry with zero price (not yet reported)
+        oracles = save_oracle_data(oracles, key, 0, 0);
+
+        save_storage(admin, price, last_update, oracles);
+        return ();
+    }
+
+    ;; REMOVE ORACLE (admin only)
+    if (op == op::remove_oracle) {
+        throw_unless(403, equal_slices(sender, admin));
+
+        slice oracle_addr = body~load_msg_addr();
+        int key = addr_hash(oracle_addr);
+
+        oracles~udict_delete?(256, key);
+
+        save_storage(admin, price, last_update, oracles);
+        return ();
+    }
+
+    ;; SET ADMIN (current admin only)
+    if (op == op::set_admin) {
+        throw_unless(403, equal_slices(sender, admin));
+
+        slice new_admin = body~load_msg_addr();
+
+        save_storage(new_admin, price, last_update, oracles);
+        return ();
+    }
+
+    throw(0xffff);
+}
+
+;; === GETTERS ===
+
+;; Returns BTC/USD price in cents (e.g., $60,000 = 6000000)
+int get_btc_usd_price() method_id {
+    (_, int price, _, _) = load_storage();
+    return price;
+}
+
+;; Returns timestamp of last price update
+int get_last_update() method_id {
+    (_, _, int last_update, _) = load_storage();
+    return last_update;
+}
+
+;; Returns seconds since last update
+int get_price_age() method_id {
+    (_, _, int last_update, _) = load_storage();
+    return now() - last_update;
+}
+
+;; Returns true (1) if price is fresh (< 1 hour old)
+int is_price_valid() method_id {
+    (_, int price, int last_update, _) = load_storage();
+    if (price == 0) { return 0; }
+    return (now() - last_update) < STALENESS_THRESHOLD;
+}
+
+;; Returns admin address
+slice get_admin() method_id {
+    (slice admin, _, _, _) = load_storage();
+    return admin;
+}
+
+;; Check if address is authorized oracle
+int is_authorized_oracle(slice addr) method_id {
+    (_, _, _, cell oracles) = load_storage();
+    return is_oracle(oracles, addr);
+}
+
+;; Get oracle's last reported price and timestamp
+(int, int) get_oracle_price(slice addr) method_id {
+    (_, _, _, cell oracles) = load_storage();
+    int key = addr_hash(addr);
+    return load_oracle_data(oracles, key);
+}
+
+;; Get number of active oracles (with fresh prices)
+int get_active_oracle_count() method_id {
+    (_, _, _, cell oracles) = load_storage();
+    int cnt = 0;
+    int current_time = now();
+
+    int key = -1;
+    do {
+        (key, slice val, int found) = oracles.udict_get_next?(256, key);
+        if (found) {
+            int price = val~load_uint(64);
+            int ts = val~load_uint(32);
+            if ((price > 0) & ((current_time - ts) < STALENESS_THRESHOLD)) {
+                cnt += 1;
+            }
+        }
+    } until (~ found);
+
+    return cnt;
+}
+
+;; Get full oracle status: (consensus_price, last_update, active_oracles, is_valid)
+(int, int, int, int) get_oracle_status() method_id {
+    (_, int price, int last_update, cell oracles) = load_storage();
+
+    int cnt = 0;
+    int current_time = now();
+
+    int key = -1;
+    do {
+        (key, slice val, int found) = oracles.udict_get_next?(256, key);
+        if (found) {
+            int p = val~load_uint(64);
+            int ts = val~load_uint(32);
+            if ((p > 0) & ((current_time - ts) < STALENESS_THRESHOLD)) {
+                cnt += 1;
+            }
+        }
+    } until (~ found);
+
+    int is_valid = (price > 0) & ((current_time - last_update) < STALENESS_THRESHOLD);
+
+    return (price, last_update, cnt, is_valid);
+}

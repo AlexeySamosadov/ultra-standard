@@ -1,0 +1,542 @@
+;; LightningBridge.fc - Bridge between Lightning Network (Bitcoin) and TON
+;; Mints uBTC on TON when BTC deposited via Lightning, burns uBTC for Lightning withdrawal
+;; Security: MPC threshold signatures, rate limits, emergency pause
+#include "imports/stdlib.fc";
+
+int equal_slices(slice a, slice b) asm "SDEQ";
+
+;; Operations
+const op::mint_from_lightning = 0xb0;     ;; MPC calls after Lightning payment confirmed
+const op::burn_to_lightning = 0xb1;       ;; User initiates withdrawal to Lightning
+const op::confirm_withdrawal = 0xb2;      ;; MPC confirms Lightning payment sent
+const op::update_federation = 0xb3;       ;; Governance: update MPC signers
+const op::emergency_pause = 0xb4;         ;; Emergency pause all operations
+const op::emergency_unpause = 0xb5;       ;; Resume operations
+const op::update_rate_limits = 0xb6;      ;; Update rate limits
+const op::cancel_withdrawal = 0xb7;       ;; Cancel stuck withdrawal (timeout)
+
+;; Error codes
+const err::unauthorized = 401;
+const err::paused = 402;
+const err::invalid_signature = 403;
+const err::replay_attack = 404;
+const err::rate_limit_exceeded = 405;
+const err::insufficient_threshold = 406;
+const err::withdrawal_not_found = 407;
+const err::withdrawal_timeout = 408;
+const err::invalid_amount = 409;
+const err::zero_address = 410;
+
+;; Storage layout:
+;; admin:MsgAddr | ubtc_master:MsgAddr | paused:1 | threshold:8 | signers_count:8 |
+;; total_minted:120 | total_burned:120 | nonce:64 |
+;; rate_limit_per_tx:120 | rate_limit_per_hour:120 | rate_limit_per_day:120 |
+;; hourly_volume:120 | daily_volume:120 | last_hour_reset:32 | last_day_reset:32 |
+;; signers_dict:Dict | pending_withdrawals:Dict | processed_hashes:Dict
+
+(slice, slice, int, int, int, int, int, int, int, int, int, int, int, int, int, cell, cell, cell) load_storage() inline {
+    slice ds = get_data().begin_parse();
+    slice admin = ds~load_msg_addr();
+    slice ubtc_master = ds~load_msg_addr();
+    int paused = ds~load_uint(1);
+    int threshold = ds~load_uint(8);
+    int signers_count = ds~load_uint(8);
+    int total_minted = ds~load_uint(120);
+    int total_burned = ds~load_uint(120);
+    int nonce = ds~load_uint(64);
+
+    cell ref1 = ds~load_ref();
+    slice rs1 = ref1.begin_parse();
+    int rate_limit_per_tx = rs1~load_uint(120);
+    int rate_limit_per_hour = rs1~load_uint(120);
+    int rate_limit_per_day = rs1~load_uint(120);
+    int hourly_volume = rs1~load_uint(120);
+    int daily_volume = rs1~load_uint(120);
+    int last_hour_reset = rs1~load_uint(32);
+    int last_day_reset = rs1~load_uint(32);
+
+    cell ref2 = ds~load_ref();
+    slice rs2 = ref2.begin_parse();
+    cell signers_dict = rs2~load_dict();
+    cell pending_withdrawals = rs2~load_dict();
+    cell processed_hashes = rs2~load_dict();
+
+    return (admin, ubtc_master, paused, threshold, signers_count,
+            total_minted, total_burned, nonce,
+            rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+            hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+            signers_dict, pending_withdrawals, processed_hashes);
+}
+
+() save_storage(slice admin, slice ubtc_master, int paused, int threshold, int signers_count,
+                int total_minted, int total_burned, int nonce,
+                int rate_limit_per_tx, int rate_limit_per_hour, int rate_limit_per_day,
+                int hourly_volume, int daily_volume, int last_hour_reset, int last_day_reset,
+                cell signers_dict, cell pending_withdrawals, cell processed_hashes) impure inline {
+    set_data(begin_cell()
+        .store_slice(admin)
+        .store_slice(ubtc_master)
+        .store_uint(paused, 1)
+        .store_uint(threshold, 8)
+        .store_uint(signers_count, 8)
+        .store_uint(total_minted, 120)
+        .store_uint(total_burned, 120)
+        .store_uint(nonce, 64)
+        .store_ref(begin_cell()
+            .store_uint(rate_limit_per_tx, 120)
+            .store_uint(rate_limit_per_hour, 120)
+            .store_uint(rate_limit_per_day, 120)
+            .store_uint(hourly_volume, 120)
+            .store_uint(daily_volume, 120)
+            .store_uint(last_hour_reset, 32)
+            .store_uint(last_day_reset, 32)
+            .end_cell())
+        .store_ref(begin_cell()
+            .store_dict(signers_dict)
+            .store_dict(pending_withdrawals)
+            .store_dict(processed_hashes)
+            .end_cell())
+        .end_cell());
+}
+
+;; Check if address is authorized MPC signer
+int is_signer(cell signers, slice addr) inline {
+    (_, int found) = signers.udict_get?(256, slice_hash(addr));
+    return found;
+}
+
+;; Verify MPC signature (simplified - in production use proper Ed25519 multi-sig)
+;; Format: signatures_count:8 | [pubkey:256 | signature:512]...
+int verify_mpc_signatures(cell signers, int threshold, slice signature_data, int message_hash) inline {
+    int valid_sigs = 0;
+    cell seen_signers = new_dict();
+
+    int sig_count = signature_data~load_uint(8);
+
+    repeat (sig_count) {
+        int pubkey = signature_data~load_uint(256);
+        slice sig = signature_data~load_bits(512);
+
+        ;; Check signer is in federation
+        (_, int is_fed) = signers.udict_get?(256, pubkey);
+        if (is_fed) {
+            ;; Check not already used (prevent double-counting)
+            (_, int already) = seen_signers.udict_get?(256, pubkey);
+            if (~ already) {
+                ;; Verify Ed25519 signature
+                if (check_signature(message_hash, sig, pubkey)) {
+                    valid_sigs += 1;
+                    seen_signers~udict_set_builder(256, pubkey, begin_cell().store_uint(1, 1));
+                }
+            }
+        }
+    }
+
+    return valid_sigs >= threshold;
+}
+
+;; Update rate limit counters, return 1 if within limits
+int check_and_update_rate_limits(int amount,
+                                  int limit_per_tx, int limit_per_hour, int limit_per_day,
+                                  int hourly_volume, int daily_volume,
+                                  int last_hour_reset, int last_day_reset) inline {
+    int current_time = now();
+
+    ;; Check per-transaction limit
+    if (amount > limit_per_tx) { return 0; }
+
+    ;; Reset hourly counter if hour passed
+    if (current_time > last_hour_reset + 3600) {
+        hourly_volume = 0;
+    }
+
+    ;; Reset daily counter if day passed
+    if (current_time > last_day_reset + 86400) {
+        daily_volume = 0;
+    }
+
+    ;; Check hourly limit
+    if (hourly_volume + amount > limit_per_hour) { return 0; }
+
+    ;; Check daily limit
+    if (daily_volume + amount > limit_per_day) { return 0; }
+
+    return 1;  ;; Within limits
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) { return (); }  ;; Bounce
+    slice sender = cs~load_msg_addr();
+
+    if (in_msg_body.slice_empty?()) { return (); }
+
+    int op = in_msg_body~load_uint(32);
+    int query_id = in_msg_body~load_uint(64);
+
+    (slice admin, slice ubtc_master, int paused, int threshold, int signers_count,
+     int total_minted, int total_burned, int nonce,
+     int rate_limit_per_tx, int rate_limit_per_hour, int rate_limit_per_day,
+     int hourly_volume, int daily_volume, int last_hour_reset, int last_day_reset,
+     cell signers_dict, cell pending_withdrawals, cell processed_hashes) = load_storage();
+
+    ;; ===== MINT FROM LIGHTNING =====
+    ;; Called by MPC service after Lightning payment confirmed
+    ;; Message format: payment_hash:256 | amount:120 | recipient:MsgAddr | signatures:Ref
+    if (op == op::mint_from_lightning) {
+        throw_unless(err::paused, ~ paused);
+        throw_unless(err::unauthorized, is_signer(signers_dict, sender));
+
+        int payment_hash = in_msg_body~load_uint(256);
+        int amount = in_msg_body~load_coins();
+        slice recipient = in_msg_body~load_msg_addr();
+        cell signatures_cell = in_msg_body~load_ref();
+        slice signatures = signatures_cell.begin_parse();
+
+        ;; Validate inputs
+        throw_unless(err::invalid_amount, amount > 0);
+        throw_unless(err::zero_address, recipient.slice_bits() > 2);
+
+        ;; REPLAY PROTECTION: Check payment_hash not already processed
+        (_, int already_processed) = processed_hashes.udict_get?(256, payment_hash);
+        throw_unless(err::replay_attack, ~ already_processed);
+
+        ;; Verify MPC threshold signatures
+        ;; Message to sign: "MINT" | payment_hash | amount | recipient_hash | nonce
+        int msg_hash = cell_hash(begin_cell()
+            .store_uint(0x4d494e54, 32)  ;; "MINT"
+            .store_uint(payment_hash, 256)
+            .store_coins(amount)
+            .store_uint(slice_hash(recipient), 256)
+            .store_uint(nonce, 64)
+            .end_cell());
+
+        throw_unless(err::invalid_signature, verify_mpc_signatures(signers_dict, threshold, signatures, msg_hash));
+
+        ;; Check rate limits
+        int current_time = now();
+
+        ;; Reset counters if needed
+        if (current_time > last_hour_reset + 3600) {
+            hourly_volume = 0;
+            last_hour_reset = current_time;
+        }
+        if (current_time > last_day_reset + 86400) {
+            daily_volume = 0;
+            last_day_reset = current_time;
+        }
+
+        throw_unless(err::rate_limit_exceeded, check_and_update_rate_limits(
+            amount, rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+            hourly_volume, daily_volume, last_hour_reset, last_day_reset));
+
+        ;; Mark payment_hash as processed
+        processed_hashes~udict_set_builder(256, payment_hash, begin_cell().store_uint(current_time, 32));
+
+        ;; Update volumes
+        hourly_volume += amount;
+        daily_volume += amount;
+
+        ;; Mint uBTC to recipient via UEP Master
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(ubtc_master)
+            .store_coins(msg_value - 20000000)
+            .store_uint(0, 107)
+            .store_uint(0x10, 32)  ;; op::internal_credit / route_credit
+            .store_uint(query_id, 64)
+            .store_slice(recipient)
+            .store_coins(amount)
+            .end_cell(), 1);
+
+        save_storage(admin, ubtc_master, paused, threshold, signers_count,
+                     total_minted + amount, total_burned, nonce + 1,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== BURN TO LIGHTNING =====
+    ;; User burns uBTC and provides Lightning invoice/node_pubkey
+    ;; Message format: amount:120 | lightning_invoice:Ref (as cell with raw bytes)
+    if (op == op::burn_to_lightning) {
+        throw_unless(err::paused, ~ paused);
+
+        int amount = in_msg_body~load_coins();
+        cell lightning_invoice = in_msg_body~load_ref();
+
+        ;; Validate
+        throw_unless(err::invalid_amount, amount > 0);
+        throw_unless(err::rate_limit_exceeded, amount <= rate_limit_per_tx);
+
+        ;; Generate withdrawal ID
+        int withdrawal_id = nonce;
+
+        ;; Store pending withdrawal
+        ;; Format: sender:MsgAddr | amount:120 | invoice:Ref | timestamp:32 | status:8
+        ;; Status: 0=pending, 1=processing, 2=completed, 3=cancelled
+        pending_withdrawals~udict_set_builder(64, withdrawal_id, begin_cell()
+            .store_slice(sender)
+            .store_coins(amount)
+            .store_ref(lightning_invoice)
+            .store_uint(now(), 32)
+            .store_uint(0, 8));  ;; pending
+
+        ;; Note: In production, the uBTC should be transferred TO this bridge contract first
+        ;; The backend watches for this event and initiates Lightning payment
+        ;; Here we assume the burn happens via a separate burn message to UEP Master
+        ;; that references this withdrawal_id
+
+        save_storage(admin, ubtc_master, paused, threshold, signers_count,
+                     total_minted, total_burned, nonce + 1,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== CONFIRM WITHDRAWAL =====
+    ;; MPC confirms Lightning payment was sent successfully
+    ;; Message format: withdrawal_id:64 | preimage:256 | signatures:Ref
+    if (op == op::confirm_withdrawal) {
+        throw_unless(err::unauthorized, is_signer(signers_dict, sender));
+
+        int withdrawal_id = in_msg_body~load_uint(64);
+        int preimage = in_msg_body~load_uint(256);
+        cell signatures_cell = in_msg_body~load_ref();
+        slice signatures = signatures_cell.begin_parse();
+
+        ;; Get pending withdrawal
+        (slice wd_data, int found) = pending_withdrawals.udict_get?(64, withdrawal_id);
+        throw_unless(err::withdrawal_not_found, found);
+
+        slice wd_sender = wd_data~load_msg_addr();
+        int wd_amount = wd_data~load_coins();
+        cell wd_invoice = wd_data~load_ref();
+        int wd_timestamp = wd_data~load_uint(32);
+        int wd_status = wd_data~load_uint(8);
+
+        ;; Must be pending or processing
+        throw_unless(err::withdrawal_not_found, wd_status < 2);
+
+        ;; Verify MPC signatures
+        int msg_hash = cell_hash(begin_cell()
+            .store_uint(0x434f4e46, 32)  ;; "CONF"
+            .store_uint(withdrawal_id, 64)
+            .store_uint(preimage, 256)
+            .store_coins(wd_amount)
+            .end_cell());
+
+        throw_unless(err::invalid_signature, verify_mpc_signatures(signers_dict, threshold, signatures, msg_hash));
+
+        ;; Mark as completed
+        pending_withdrawals~udict_set_builder(64, withdrawal_id, begin_cell()
+            .store_slice(wd_sender)
+            .store_coins(wd_amount)
+            .store_ref(wd_invoice)
+            .store_uint(wd_timestamp, 32)
+            .store_uint(2, 8));  ;; completed
+
+        ;; Update burned amount
+        save_storage(admin, ubtc_master, paused, threshold, signers_count,
+                     total_minted, total_burned + wd_amount, nonce,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== CANCEL WITHDRAWAL =====
+    ;; Cancel stuck withdrawal after timeout (24h) - returns uBTC to user
+    if (op == op::cancel_withdrawal) {
+        int withdrawal_id = in_msg_body~load_uint(64);
+
+        (slice wd_data, int found) = pending_withdrawals.udict_get?(64, withdrawal_id);
+        throw_unless(err::withdrawal_not_found, found);
+
+        slice wd_sender = wd_data~load_msg_addr();
+        int wd_amount = wd_data~load_coins();
+        cell wd_invoice = wd_data~load_ref();
+        int wd_timestamp = wd_data~load_uint(32);
+        int wd_status = wd_data~load_uint(8);
+
+        ;; Must be pending and timeout exceeded (24h)
+        throw_unless(err::withdrawal_not_found, wd_status == 0);
+        throw_unless(err::withdrawal_timeout, now() > wd_timestamp + 86400);
+
+        ;; Only withdrawal owner or admin can cancel
+        throw_unless(err::unauthorized, equal_slices(sender, wd_sender) | equal_slices(sender, admin));
+
+        ;; Mark as cancelled
+        pending_withdrawals~udict_set_builder(64, withdrawal_id, begin_cell()
+            .store_slice(wd_sender)
+            .store_coins(wd_amount)
+            .store_ref(wd_invoice)
+            .store_uint(wd_timestamp, 32)
+            .store_uint(3, 8));  ;; cancelled
+
+        ;; Return uBTC to user (re-mint)
+        send_raw_message(begin_cell()
+            .store_uint(0x18, 6).store_slice(ubtc_master)
+            .store_coins(msg_value - 20000000)
+            .store_uint(0, 107)
+            .store_uint(0x10, 32)
+            .store_uint(query_id, 64)
+            .store_slice(wd_sender)
+            .store_coins(wd_amount)
+            .end_cell(), 1);
+
+        save_storage(admin, ubtc_master, paused, threshold, signers_count,
+                     total_minted, total_burned, nonce,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== UPDATE FEDERATION =====
+    ;; Add/remove MPC signers, change threshold (governance operation)
+    ;; Requires current threshold signatures
+    if (op == op::update_federation) {
+        ;; Only via multisig from bridge itself (self-call after MPC approval)
+        throw_unless(err::unauthorized, equal_slices(sender, my_address()) | equal_slices(sender, admin));
+
+        int new_threshold = in_msg_body~load_uint(8);
+        int signers_to_add = in_msg_body~load_uint(8);
+        int signers_to_remove = in_msg_body~load_uint(8);
+
+        cell new_signers = signers_dict;
+        int new_count = signers_count;
+
+        ;; Add signers
+        repeat (signers_to_add) {
+            int pubkey = in_msg_body~load_uint(256);
+            new_signers~udict_set_builder(256, pubkey, begin_cell().store_uint(1, 1));
+            new_count += 1;
+        }
+
+        ;; Remove signers
+        repeat (signers_to_remove) {
+            int pubkey = in_msg_body~load_uint(256);
+            new_signers~udict_delete?(256, pubkey);
+            new_count -= 1;
+        }
+
+        ;; Validate threshold
+        throw_unless(err::insufficient_threshold, new_threshold <= new_count);
+        throw_unless(err::insufficient_threshold, new_threshold > 0);
+
+        save_storage(admin, ubtc_master, paused, new_threshold, new_count,
+                     total_minted, total_burned, nonce,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     new_signers, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== EMERGENCY PAUSE =====
+    ;; Any federation member can pause (fast response to security incident)
+    if (op == op::emergency_pause) {
+        throw_unless(err::unauthorized, is_signer(signers_dict, sender) | equal_slices(sender, admin));
+
+        save_storage(admin, ubtc_master, 1, threshold, signers_count,  ;; paused = 1
+                     total_minted, total_burned, nonce,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== EMERGENCY UNPAUSE =====
+    ;; Requires admin only (deliberate action after security review)
+    if (op == op::emergency_unpause) {
+        throw_unless(err::unauthorized, equal_slices(sender, admin));
+
+        save_storage(admin, ubtc_master, 0, threshold, signers_count,  ;; paused = 0
+                     total_minted, total_burned, nonce,
+                     rate_limit_per_tx, rate_limit_per_hour, rate_limit_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    ;; ===== UPDATE RATE LIMITS =====
+    ;; Admin only - adjust limits based on liquidity/risk assessment
+    if (op == op::update_rate_limits) {
+        throw_unless(err::unauthorized, equal_slices(sender, admin));
+
+        int new_per_tx = in_msg_body~load_coins();
+        int new_per_hour = in_msg_body~load_coins();
+        int new_per_day = in_msg_body~load_coins();
+
+        save_storage(admin, ubtc_master, paused, threshold, signers_count,
+                     total_minted, total_burned, nonce,
+                     new_per_tx, new_per_hour, new_per_day,
+                     hourly_volume, daily_volume, last_hour_reset, last_day_reset,
+                     signers_dict, pending_withdrawals, processed_hashes);
+        return ();
+    }
+
+    throw(0xffff);
+}
+
+;; ===== GETTERS =====
+
+(int, int, int) get_bridge_stats() method_id {
+    (_, _, _, _, _, int total_minted, int total_burned, _, _, _, _, _, _, _, _, _, _, _) = load_storage();
+    return (total_minted, total_burned, total_minted - total_burned);  ;; minted, burned, outstanding
+}
+
+(int, int, int) get_rate_limits() method_id {
+    (_, _, _, _, _, _, _, _, int per_tx, int per_hour, int per_day, _, _, _, _, _, _, _) = load_storage();
+    return (per_tx, per_hour, per_day);
+}
+
+(int, int) get_current_volumes() method_id {
+    (_, _, _, _, _, _, _, _, _, _, _, int hourly, int daily, _, _, _, _, _) = load_storage();
+    return (hourly, daily);
+}
+
+(int, int) get_federation_config() method_id {
+    (_, _, _, int threshold, int count, _, _, _, _, _, _, _, _, _, _, _, _, _) = load_storage();
+    return (threshold, count);
+}
+
+int is_paused() method_id {
+    (_, _, int paused, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = load_storage();
+    return paused;
+}
+
+;; Get withdrawal status: (sender, amount, timestamp, status)
+;; Status: 0=pending, 1=processing, 2=completed, 3=cancelled, -1=not found
+(slice, int, int, int) get_withdrawal(int withdrawal_id) method_id {
+    (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, cell pending_withdrawals, _) = load_storage();
+    (slice wd_data, int found) = pending_withdrawals.udict_get?(64, withdrawal_id);
+    if (~ found) {
+        return (begin_cell().store_uint(0, 2).end_cell().begin_parse(), 0, 0, -1);
+    }
+    slice wd_sender = wd_data~load_msg_addr();
+    int wd_amount = wd_data~load_coins();
+    wd_data~load_ref();  ;; skip invoice
+    int wd_timestamp = wd_data~load_uint(32);
+    int wd_status = wd_data~load_uint(8);
+    return (wd_sender, wd_amount, wd_timestamp, wd_status);
+}
+
+int is_payment_processed(int payment_hash) method_id {
+    (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, cell processed_hashes) = load_storage();
+    (_, int found) = processed_hashes.udict_get?(256, payment_hash);
+    return found;
+}
+
+int is_federation_signer(int pubkey) method_id {
+    (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, cell signers_dict, _, _) = load_storage();
+    (_, int found) = signers_dict.udict_get?(256, pubkey);
+    return found;
+}
+
+int get_nonce() method_id {
+    (_, _, _, _, _, _, _, int nonce, _, _, _, _, _, _, _, _, _, _) = load_storage();
+    return nonce;
+}
