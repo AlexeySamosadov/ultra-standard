@@ -76,18 +76,19 @@ cell save_pending(int param, int val, int t, int vf, int va, cell voters) inline
     return begin_cell().store_uint(param,8).store_uint(val,16).store_uint(t,32).store_uint(vf,64).store_uint(va,64).store_dict(voters).end_cell();
 }
 
-;; User: bal:120 | bscore:16 | cscore:16 | repaid:64 | loan:64 | due:32 | collector:addr | mentor:addr | mentees:8
-(int, int, int, int, int, int, slice, slice, int) load_user(cell users, slice addr) inline {
+;; User: bal:120 | bscore:16 | cscore:16 | repaid:64 | loan:64 | due:32 | debt_cost:64 | collector:addr | mentor:addr | mentees:8
+;; debt_cost = price collector paid for this debt (for ROI calculation)
+(int, int, int, int, int, int, int, slice, slice, int) load_user(cell users, slice addr) inline {
     (slice d, int f) = users.udict_get?(256, addr_key(addr));
     slice n = begin_cell().store_uint(0,2).end_cell().begin_parse();
-    if (~ f) { return (0, 0, 0, 0, 0, 0, n, n, 0); }
-    return (d~load_uint(120), d~load_uint(16), d~load_uint(16), d~load_uint(64), d~load_uint(64), d~load_uint(32), d~load_msg_addr(), d~load_msg_addr(), d~load_uint(8));
+    if (~ f) { return (0, 0, 0, 0, 0, 0, 0, n, n, 0); }
+    return (d~load_uint(120), d~load_uint(16), d~load_uint(16), d~load_uint(64), d~load_uint(64), d~load_uint(32), d~load_uint(64), d~load_msg_addr(), d~load_msg_addr(), d~load_uint(8));
 }
 
-cell save_user(cell users, slice addr, int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) inline {
+cell save_user(cell users, slice addr, int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) inline {
     return users.udict_set_builder(256, addr_key(addr), begin_cell()
         .store_uint(bal, 120).store_uint(min(max(bs,0),65535), 16).store_uint(min(max(cs,0),65535), 16)
-        .store_uint(rep, 64).store_uint(loan, 64).store_uint(due, 32).store_slice(col).store_slice(ment).store_uint(min(mc,255), 8));
+        .store_uint(rep, 64).store_uint(loan, 64).store_uint(due, 32).store_uint(dcost, 64).store_slice(col).store_slice(ment).store_uint(min(mc,255), 8));
 }
 
 int loan_limit(int score, int repaid, int mult, int pct) inline {
@@ -103,7 +104,7 @@ int check_20pct(int old, int new) inline {
 ;; Effective collect_score (own + mentor's if has mentor)
 int eff_cscore(cell users, int own_cscore, slice mentor) inline {
     if (mentor.slice_bits() <= 2) { return own_cscore; }
-    (_, _, int mcs, _, _, _, _, _, _) = load_user(users, mentor);
+    (_, _, int mcs, _, _, _, _, _, _, _) = load_user(users, mentor);
     return max(own_cscore, mcs);  ;; use mentor's score if higher
 }
 
@@ -126,8 +127,8 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         throw_unless(403, equal_slices(sender, master));
         slice to = body~load_msg_addr();
         int amt = body~load_coins();
-        (int b, int bs, int cs, int r, int l, int d, slice c, slice m, int mc) = load_user(users, to);
-        users = save_user(users, to, b + amt, bs, cs, r, l, d, c, m, mc);
+        (int b, int bs, int cs, int r, int l, int d, int dc, slice c, slice m, int mc) = load_user(users, to);
+        users = save_user(users, to, b + amt, bs, cs, r, l, d, dc, c, m, mc);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -144,11 +145,11 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         int amt = body~load_coins();
         slice vault = body~load_msg_addr();
         throw_unless(102, shard_of(sender) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, sender);
         throw_unless(103, amt <= bal);
         throw_unless(104, loan == 0);  ;; can't withdraw with active loan
         ;; Burn tokens and notify vault
-        users = save_user(users, sender, bal - amt, bs, cs, rep, loan, due, col, ment, mc);
+        users = save_user(users, sender, bal - amt, bs, cs, rep, loan, due, dcost, col, ment, mc);
         send_raw_message(begin_cell()
             .store_uint(0x18, 6).store_slice(vault)
             .store_coins(msg_value - 10000000)
@@ -167,12 +168,12 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         throw_unless(400, paused == 0);
         int amt = body~load_coins();
         throw_unless(102, shard_of(sender) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, sender);
         throw_unless(200, loan == 0);
         throw_unless(201, col.slice_bits() <= 2);
         int limit = loan_limit(bs, rep, cfg3, cfg4);
         throw_unless(202, amt <= limit);
-        users = save_user(users, sender, bal + amt, bs, cs, rep, amt, now() + 30 * SECONDS_PER_DAY, null_addr, ment, mc);
+        users = save_user(users, sender, bal + amt, bs, cs, rep, amt, now() + 30 * SECONDS_PER_DAY, 0, null_addr, ment, mc);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -181,13 +182,13 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
     if (op == op::repay) {
         int amt = body~load_coins();
         throw_unless(102, shard_of(sender) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, sender);
         throw_unless(210, bal >= amt);
         throw_unless(211, loan > 0);
         throw_unless(212, col.slice_bits() <= 2);
         int pay = min(amt, loan);
         int new_bs = bs + ((pay == loan) ? (pay / 1000000000 / cfg1) : 0);  ;; convert nano to tokens first
-        users = save_user(users, sender, bal - pay, new_bs, cs, rep + pay, loan - pay, (loan > pay) ? due : 0, null_addr, ment, mc);
+        users = save_user(users, sender, bal - pay, new_bs, cs, rep + pay, loan - pay, (loan > pay) ? due : 0, 0, null_addr, ment, mc);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -198,7 +199,7 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         int bid = body~load_coins();
         throw_unless(102, shard_of(sender) == shard);
         throw_unless(102, shard_of(debtor) == shard);
-        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, slice dcol, slice dment, int dmc) = load_user(users, debtor);
+        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, int ddcost, slice dcol, slice dment, int dmc) = load_user(users, debtor);
         throw_unless(300, dloan > 0);
         throw_unless(301, now() > ddue + 30 * SECONDS_PER_DAY);
         throw_unless(302, dcol.slice_bits() <= 2);
@@ -207,18 +208,19 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         int pct = cfg7 - min(days, 30) * (cfg7 - cfg8) / 30;
         throw_unless(303, bid >= muldiv(dloan, pct, 100));
         ;; Check collector score (own or via mentor)
-        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, sender);
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, int cdcost, slice ccol, slice cment, int cmc) = load_user(users, sender);
         int eff_cs = eff_cscore(users, ccs, cment);
         throw_unless(304, eff_cs >= cfg9);
         throw_unless(305, cbal >= bid);
         ;; Transfer + mentor bonus
         int cs_gain = 1;
-        users = save_user(users, sender, cbal - bid, cbs, ccs + cs_gain, crep, cloan, cdue, ccol, cment, cmc);
+        users = save_user(users, sender, cbal - bid, cbs, ccs + cs_gain, crep, cloan, cdue, cdcost, ccol, cment, cmc);
         if (cment.slice_bits() > 2) {
-            (int mb, int mbs, int mcs, int mr, int ml, int md, slice mc2, slice mm, int mmc) = load_user(users, cment);
-            users = save_user(users, cment, mb, mbs, mcs + 1, mr, ml, md, mc2, mm, mmc);  ;; mentor +1
+            (int mb, int mbs, int mcs, int mr, int ml, int md, int mdc, slice mc2, slice mm, int mmc) = load_user(users, cment);
+            users = save_user(users, cment, mb, mbs, mcs + 1, mr, ml, md, mdc, mc2, mm, mmc);  ;; mentor +1
         }
-        users = save_user(users, debtor, dbal, 0, dcs, drep, dloan, ddue, sender, dment, dmc);
+        ;; Save debtor with collector address AND debt_cost (price collector paid)
+        users = save_user(users, debtor, dbal, 0, dcs, drep, dloan, ddue, bid, sender, dment, dmc);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -230,43 +232,83 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         slice buyer = body~load_msg_addr();
         throw_unless(102, shard_of(debtor) == shard);
         throw_unless(102, shard_of(buyer) == shard);
-        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, slice dcol, slice dment, int dmc) = load_user(users, debtor);
+        (int dbal, int dbs, int dcs, int drep, int dloan, int ddue, int ddcost, slice dcol, slice dment, int dmc) = load_user(users, debtor);
         throw_unless(400, equal_slices(sender, dcol));
         throw_unless(401, ~ equal_slices(buyer, debtor));
-        (int bbal, int bbs, int bcs, int brep, int bloan, int bdue, slice bcol, slice bment, int bmc) = load_user(users, buyer);
+        (int bbal, int bbs, int bcs, int brep, int bloan, int bdue, int bdcost, slice bcol, slice bment, int bmc) = load_user(users, buyer);
         throw_unless(402, bbal >= price);
         ;; Buyer gets borrow_score
-        users = save_user(users, buyer, bbal - price, bbs + price / 1000000000 / cfg2, bcs, brep + price, bloan, bdue, bcol, bment, bmc);
-        ;; Collector gets paid + cscore
-        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, sender);
-        users = save_user(users, sender, cbal + price, cbs, ccs + 3, crep, cloan, cdue, ccol, cment, cmc);
+        users = save_user(users, buyer, bbal - price, bbs + price / 1000000000 / cfg2, bcs, brep + price, bloan, bdue, bdcost, bcol, bment, bmc);
+        ;; Collector gets paid + cscore based on ROI
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, int cdcost, slice ccol, slice cment, int cmc) = load_user(users, sender);
+        ;; ROI = (price - ddcost) / ddcost, but calculate in basis points to avoid division
+        int cs_gain = 0;
+        if (ddcost > 0) {
+            ;; profit = price - ddcost, ROI = profit / ddcost
+            int profit = price - ddcost;
+            if (profit >= muldiv(ddcost, 50, 100)) { cs_gain = 5; }       ;; ROI >= 50%
+            elseif (profit >= 0) { cs_gain = 2; }                         ;; ROI >= 0%
+            ;; No penalty for selling at loss - that's business risk
+        } else {
+            cs_gain = 3;  ;; legacy: if no cost recorded, give moderate bonus
+        }
+        users = save_user(users, sender, cbal + price, cbs, ccs + cs_gain, crep, cloan, cdue, cdcost, ccol, cment, cmc);
         ;; Debt cleared
-        users = save_user(users, debtor, dbal, dbs, dcs, drep, 0, 0, null_addr, dment, dmc);
+        users = save_user(users, debtor, dbal, dbs, dcs, drep, 0, 0, 0, null_addr, dment, dmc);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
 
-    ;; SETTLEMENT (debtor pays collector)
+    ;; SETTLEMENT (debtor pays collector) - ROI-based scoring
     if (op == op::settlement) {
         int amt = body~load_coins();
         throw_unless(102, shard_of(sender) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, sender);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, sender);
         throw_unless(500, loan > 0);
         throw_unless(501, col.slice_bits() > 2);
         throw_unless(502, bal >= amt);
-        throw_unless(503, amt >= muldiv(loan, cfg5, 100));
+        throw_unless(503, amt >= muldiv(loan, cfg5, 100));  ;; minimum settlement %
+
         ;; Debtor pays, gets score
-        users = save_user(users, sender, bal - amt, bs + amt / 1000000000 / cfg1, cs, rep + amt, 0, 0, null_addr, ment, mc);
-        ;; Collector gets (100-pool_pct)%, cscore based on settlement quality
+        users = save_user(users, sender, bal - amt, bs + amt / 1000000000 / cfg1, cs, rep + amt, 0, 0, 0, null_addr, ment, mc);
+
+        ;; Collector gets (100-pool_pct)%
         int to_col = muldiv(amt, 100 - cfg6, 100);
-        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, slice ccol, slice cment, int cmc) = load_user(users, col);
-        int cs_gain = (amt >= muldiv(loan, 70, 100)) ? 5 : ((amt >= muldiv(loan, 50, 100)) ? 1 : 0);
-        int cs_loss = (amt < muldiv(loan, 30, 100)) ? 30 : ((amt < muldiv(loan, 50, 100)) ? 10 : 0);
-        users = save_user(users, col, cbal + to_col, cbs, ccs + cs_gain - cs_loss, crep, cloan, cdue, ccol, cment, cmc);
-        ;; Mentor penalty if low settlement
-        if ((cs_loss > 0) & (cment.slice_bits() > 2)) {
-            (int mb, int mbs, int mcs, int mr, int ml, int md, slice mc2, slice mm, int mmc) = load_user(users, cment);
-            users = save_user(users, cment, mb, mbs, mcs - cs_loss / 2, mr, ml, md, mc2, mm, mmc);
+        (int cbal, int cbs, int ccs, int crep, int cloan, int cdue, int cdcost, slice ccol, slice cment, int cmc) = load_user(users, col);
+
+        ;; === ROI-BASED SCORING ===
+        ;; dcost = what collector paid for this debt
+        ;; to_col = what collector receives from settlement
+        ;; profit = to_col - dcost
+        ;; ROI = profit / dcost
+        int cs_gain = 0;
+        int cs_loss = 0;
+        if (dcost > 0) {
+            int profit = to_col - dcost;
+            if (profit >= muldiv(dcost, 100, 100)) {
+                cs_gain = 10;  ;; ROI >= 100% (doubled money) - excellent!
+            } elseif (profit >= muldiv(dcost, 50, 100)) {
+                cs_gain = 5;   ;; ROI >= 50% - great work
+            } elseif (profit >= 0) {
+                cs_gain = 2;   ;; ROI >= 0% - made profit
+            } elseif (profit >= - muldiv(dcost, 30, 100)) {
+                cs_gain = 0;   ;; ROI >= -30% - small loss, no penalty
+            } elseif (profit >= - muldiv(dcost, 70, 100)) {
+                cs_loss = 5;   ;; ROI >= -70% - significant loss
+            } else {
+                cs_loss = 15;  ;; ROI < -70% - major loss
+            }
+        } else {
+            ;; Legacy: no cost recorded, use old logic based on % of loan
+            cs_gain = (amt >= muldiv(loan, 70, 100)) ? 5 : ((amt >= muldiv(loan, 50, 100)) ? 1 : 0);
+        }
+
+        users = save_user(users, col, cbal + to_col, cbs, ccs + cs_gain - cs_loss, crep, cloan, cdue, cdcost, ccol, cment, cmc);
+
+        ;; Mentor penalty only if significant loss
+        if ((cs_loss >= 5) & (cment.slice_bits() > 2)) {
+            (int mb, int mbs, int mcs, int mr, int ml, int md, int mdc, slice mc2, slice mm, int mmc) = load_user(users, cment);
+            users = save_user(users, cment, mb, mbs, mcs - cs_loss / 3, mr, ml, md, mdc, mc2, mm, mmc);
         }
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
@@ -277,13 +319,13 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         slice mentor = body~load_msg_addr();
         throw_unless(102, shard_of(sender) == shard);
         throw_unless(102, shard_of(mentor) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice old_ment, int mc) = load_user(users, sender);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice old_ment, int mc) = load_user(users, sender);
         throw_unless(600, old_ment.slice_bits() <= 2);  ;; no existing mentor
-        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, slice mcol, slice mment, int mmc) = load_user(users, mentor);
+        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, int mdcost, slice mcol, slice mment, int mmc) = load_user(users, mentor);
         throw_unless(601, mcs >= 200);  ;; mentor needs cscore 200+
         throw_unless(602, mmc < MAX_MENTEES);  ;; mentor has room
-        users = save_user(users, sender, bal, bs, cs, rep, loan, due, col, mentor, mc);
-        users = save_user(users, mentor, mbal, mbs, mcs, mrep, mloan, mdue, mcol, mment, mmc + 1);
+        users = save_user(users, sender, bal, bs, cs, rep, loan, due, dcost, col, mentor, mc);
+        users = save_user(users, mentor, mbal, mbs, mcs, mrep, mloan, mdue, mdcost, mcol, mment, mmc + 1);
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -292,11 +334,11 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
     if (op == op::remove_mentee) {
         slice mentee = body~load_msg_addr();
         throw_unless(102, shard_of(mentee) == shard);
-        (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, mentee);
+        (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, mentee);
         throw_unless(700, equal_slices(sender, ment));  ;; only mentor can remove
-        users = save_user(users, mentee, bal, bs, cs, rep, loan, due, col, null_addr, mc);
-        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, slice mcol, slice mment, int mmc) = load_user(users, sender);
-        users = save_user(users, sender, mbal, mbs, mcs, mrep, mloan, mdue, mcol, mment, max(mmc - 1, 0));
+        users = save_user(users, mentee, bal, bs, cs, rep, loan, due, dcost, col, null_addr, mc);
+        (int mbal, int mbs, int mcs, int mrep, int mloan, int mdue, int mdcost, slice mcol, slice mment, int mmc) = load_user(users, sender);
+        users = save_user(users, sender, mbal, mbs, mcs, mrep, mloan, mdue, mdcost, mcol, mment, max(mmc - 1, 0));
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
     }
@@ -325,7 +367,7 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         throw_unless(701, now() < t);
         (_, int found) = voters.udict_get?(256, addr_key(sender));
         throw_unless(702, ~ found);
-        (int bal, _, _, _, _, _, _, _, _) = load_user(users, sender);
+        (int bal, _, _, _, _, _, _, _, _, _) = load_user(users, sender);
         throw_unless(703, bal > 0);
         voters~udict_set_builder(256, addr_key(sender), begin_cell().store_uint(1, 1));
         pending = save_pending(p, v, t, vf + (support ? bal : 0), va + (support ? 0 : bal), voters);
@@ -372,15 +414,15 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
 
 ;; === GETTERS ===
 
-(int, int, int, int, int, int, int, int) get_user(slice addr) method_id {
+(int, int, int, int, int, int, int, int, int) get_user(slice addr) method_id {
     (_, int shard, _, _, cell config, _, cell users) = load_storage();
-    if (shard_of(addr) != shard) { return (0,0,0,0,0,0,0,0); }
+    if (shard_of(addr) != shard) { return (0,0,0,0,0,0,0,0,0); }
     (int cfg1, int cfg2, int cfg3, int cfg4, _, _, _, _, _) = load_config(config);
-    (int bal, int bs, int cs, int rep, int loan, int due, slice col, slice ment, int mc) = load_user(users, addr);
+    (int bal, int bs, int cs, int rep, int loan, int due, int dcost, slice col, slice ment, int mc) = load_user(users, addr);
     int limit = loan_limit(bs, rep, cfg3, cfg4);
     int has_col = (col.slice_bits() > 2) ? 1 : 0;
     int has_ment = (ment.slice_bits() > 2) ? 1 : 0;
-    return (bal, bs, cs, rep, loan, limit, has_col, has_ment + mc * 256);
+    return (bal, bs, cs, rep, loan, limit, dcost, has_col, has_ment + mc * 256);
 }
 
 (int, int, int, int, int, int, int, int, int) get_config() method_id {
