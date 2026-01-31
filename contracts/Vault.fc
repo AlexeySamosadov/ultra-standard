@@ -8,15 +8,15 @@ const op::deposit = 0x7362d09c;  ;; jetton transfer_notification
 const op::withdraw = 0x50;
 const op::deploy_wrapped = 0x51;
 
-;; Storage: admin | jetton_wallet | uep_master | total_deposited
-(slice, slice, slice, int) load_storage() inline {
+;; Storage: admin | jetton_wallet | uep_master | total_deposited | init_deadline
+(slice, slice, slice, int, int) load_storage() inline {
     slice ds = get_data().begin_parse();
-    return (ds~load_msg_addr(), ds~load_msg_addr(), ds~load_msg_addr(), ds~load_uint(120));
+    return (ds~load_msg_addr(), ds~load_msg_addr(), ds~load_msg_addr(), ds~load_uint(120), ds~load_uint(32));
 }
 
-() save_storage(slice admin, slice jetton_wallet, slice uep_master, int total) impure inline {
+() save_storage(slice admin, slice jetton_wallet, slice uep_master, int total, int deadline) impure inline {
     set_data(begin_cell().store_slice(admin).store_slice(jetton_wallet)
-        .store_slice(uep_master).store_uint(total, 120).end_cell());
+        .store_slice(uep_master).store_uint(total, 120).store_uint(deadline, 32).end_cell());
 }
 
 () recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
@@ -28,11 +28,12 @@ const op::deploy_wrapped = 0x51;
     if (in_msg_body.slice_empty?()) { return (); }
     int op = in_msg_body~load_uint(32);
     
-    (slice admin, slice jetton_wallet, slice uep_master, int total) = load_storage();
-    
+    (slice admin, slice jetton_wallet, slice uep_master, int total, int deadline) = load_storage();
+
     ;; Deposit: receive jetton transfer_notification from our jetton_wallet
     if (op == op::deposit) {
-        ;; Only accept from our jetton wallet
+        ;; Only accept from our jetton wallet (must be initialized)
+        throw_unless(400, jetton_wallet.slice_bits() > 2);  ;; wallet must be set
         throw_unless(401, equal_slices(sender, jetton_wallet));
         
         int query_id = in_msg_body~load_uint(64);
@@ -50,20 +51,20 @@ const op::deploy_wrapped = 0x51;
             .store_coins(amount)
         .end_cell(), 1);
         
-        save_storage(admin, jetton_wallet, uep_master, total + amount);
+        save_storage(admin, jetton_wallet, uep_master, total + amount, deadline);
         return ();
     }
-    
+
     ;; Withdraw: burn uXXX, send jetton back
     if (op == op::withdraw) {
         int query_id = in_msg_body~load_uint(64);
         int amount = in_msg_body~load_coins();
         slice to = in_msg_body~load_msg_addr();
-        
+
         ;; Only UEP master can request withdrawal (after burning)
         throw_unless(401, equal_slices(sender, uep_master));
         throw_unless(402, amount <= total);
-        
+
         ;; Send jetton back to user
         send_raw_message(begin_cell()
             .store_uint(0x18, 6).store_slice(jetton_wallet)
@@ -78,21 +79,24 @@ const op::deploy_wrapped = 0x51;
             .store_coins(1)    ;; forward_ton_amount
             .store_uint(0, 1)  ;; no forward payload
         .end_cell(), 1);
-        
-        save_storage(admin, jetton_wallet, uep_master, total - amount);
+
+        save_storage(admin, jetton_wallet, uep_master, total - amount, deadline);
         return ();
     }
-    
-    ;; Admin: set jetton wallet address after deployment
+
+    ;; Admin: set jetton wallet address after deployment (ONE TIME ONLY)
     if (op == op::deploy_wrapped) {
         throw_unless(401, equal_slices(sender, admin));
+        throw_unless(410, jetton_wallet.slice_bits() <= 2);  ;; can only set once
+        throw_unless(411, now() <= deadline);  ;; must be within 24h of deployment
         slice new_jetton_wallet = in_msg_body~load_msg_addr();
-        save_storage(admin, new_jetton_wallet, uep_master, total);
+        save_storage(admin, new_jetton_wallet, uep_master, total, deadline);
         return ();
     }
 }
 
 ;; Getters
-int get_total_deposited() method_id { (_, _, _, int t) = load_storage(); return t; }
-slice get_jetton_wallet() method_id { (_, slice j, _, _) = load_storage(); return j; }
-slice get_uep_master() method_id { (_, _, slice u, _) = load_storage(); return u; }
+int get_total_deposited() method_id { (_, _, _, int t, _) = load_storage(); return t; }
+slice get_jetton_wallet() method_id { (_, slice j, _, _, _) = load_storage(); return j; }
+slice get_uep_master() method_id { (_, _, slice u, _, _) = load_storage(); return u; }
+int get_init_deadline() method_id { (_, _, _, _, int d) = load_storage(); return d; }

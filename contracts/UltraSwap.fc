@@ -38,7 +38,7 @@ int calc_out(int amt_in, int res_in, int res_out) inline {
     (slice owner, slice token_a, slice token_b, int res_a, int res_b) = load_data();
     
     ;; GASLESS SWAP from GasStation via TokenMaster
-    ;; Format: op | query_id | ref{gas_station, from, to_user, amount_in, fee, a_to_b}
+    ;; Format: op | query_id | ref{gas_station, from, to_user, amount_in, fee, a_to_b, min_out}
     if (op == op::gasless_swap) {
         cell inner = body~load_ref();
         slice data = inner.begin_parse();
@@ -48,11 +48,15 @@ int calc_out(int amt_in, int res_in, int res_out) inline {
         int amount_in = data~load_coins();
         int fee = data~load_coins();
         int a_to_b = data~load_uint(1);
-        
+        int min_amount_out = data~load_coins();  ;; SLIPPAGE PROTECTION
+
         ;; Calc swap
-        int amount_out = a_to_b 
+        int amount_out = a_to_b
             ? calc_out(amount_in, res_a, res_b)
             : calc_out(amount_in, res_b, res_a);
+
+        ;; SLIPPAGE CHECK - protect against MEV sandwich attacks
+        throw_unless(110, amount_out >= min_amount_out);
         
         ;; Update reserves
         if (a_to_b) {

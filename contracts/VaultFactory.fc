@@ -86,12 +86,13 @@ slice calc_address(int wc, cell state_init) inline {
             .store_uint(0, 32)  ;; empty body
         .end_cell(), 1);
         
-        ;; 2. Deploy Vault with correct master_addr
+        ;; 2. Deploy Vault with correct master_addr + 24h deadline for init
         cell vault_data2 = begin_cell()
             .store_slice(sender)  ;; admin
-            .store_uint(0, 2)  ;; jetton_wallet (set later)
+            .store_uint(0, 2)  ;; jetton_wallet (set later via deploy_wrapped)
             .store_slice(master_addr)  ;; uep_master - NOW CORRECT
             .store_uint(0, 120)  ;; total_deposited
+            .store_uint(now() + 86400, 32)  ;; init_deadline: 24h to set jetton_wallet
         .end_cell();
         
         cell vault_init2 = calc_state_init(vault_code, vault_data2);

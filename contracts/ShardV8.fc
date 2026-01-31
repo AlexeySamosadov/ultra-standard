@@ -30,6 +30,7 @@ const op::emergency_unpause = 0xDE;
 const SECONDS_PER_DAY = 86400;
 const TIMELOCK = 604800;  ;; 7 days for production
 const MAX_MENTEES = 3;
+const MIN_QUORUM = 1000000000000;  ;; 1000 tokens minimum votes for quorum
 
 int shard_of(slice addr) inline { return cell_hash(begin_cell().store_slice(addr).end_cell()) >> 252; }
 int addr_key(slice addr) inline { return cell_hash(begin_cell().store_slice(addr).end_cell()); }
@@ -307,6 +308,10 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         int p = body~load_uint(8);
         int v = body~load_uint(16);
         throw_unless(601, check_20pct(get_param(config, p), v));
+        ;; VALIDATION: auction percentages must be <= 100
+        throw_unless(602, (p != 7) | (v <= 100));  ;; cfg7 (auction_start) <= 100%
+        throw_unless(603, (p != 8) | (v <= 100));  ;; cfg8 (auction_min) <= 100%
+        throw_unless(604, (p != 7) | (v >= cfg8)); ;; auction_start >= auction_min
         pending = save_pending(p, v, now() + TIMELOCK, 0, 0, new_dict());
         save_storage(master, shard, admin, paused, config, pending, users);
         return ();
@@ -332,7 +337,8 @@ int eff_cscore(cell users, int own_cscore, slice mentor) inline {
         (int p, int v, int t, int vf, int va, _) = load_pending(pending);
         throw_unless(800, p > 0);
         throw_unless(801, now() >= t);
-        throw_unless(802, vf >= va);
+        throw_unless(802, vf >= va);  ;; more FOR than AGAINST
+        throw_unless(803, vf + va >= MIN_QUORUM);  ;; QUORUM: minimum participation
         (int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9) = load_config(config);
         if (p == 1) { p1 = v; } if (p == 2) { p2 = v; } if (p == 3) { p3 = v; }
         if (p == 4) { p4 = v; } if (p == 5) { p5 = v; } if (p == 6) { p6 = v; }
