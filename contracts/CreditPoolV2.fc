@@ -24,22 +24,27 @@ const LIQUIDATION_RATIO = 120;
 const SCORE_MULTIPLIER = 20;
 
 ;; Storage: admin, token, total_deposits, total_borrowed, insurance_pool,
-;;          loans{user_hash -> loan_data}, credit_registry, oracle_address,
-;;          btc_price (USD cents per BTC), price_timestamp
+;;          ref1: loans dict
+;;          ref2: credit_registry, oracle_address, btc_price, price_timestamp
 (slice, slice, int, int, int, cell, slice, slice, int, int) load_data() inline {
     slice ds = get_data().begin_parse();
-    return (
-        ds~load_msg_addr(),   ;; admin
-        ds~load_msg_addr(),   ;; token (BTC or wrapped BTC)
-        ds~load_uint(120),    ;; total_deposits (in satoshi)
-        ds~load_uint(120),    ;; total_borrowed (in satoshi)
-        ds~load_uint(120),    ;; insurance_pool (in satoshi)
-        ds~load_dict(),       ;; loans {user_hash -> amount_sat:120, due_date:32, collateral_sat:120, debt_usd:64}
-        ds~load_msg_addr(),   ;; credit_registry
-        ds~load_msg_addr(),   ;; oracle_address
-        ds~load_uint(64),     ;; btc_price (USD cents per 1 BTC, e.g., 6000000 = $60,000)
-        ds~load_uint(32)      ;; price_timestamp
-    );
+    slice admin = ds~load_msg_addr();
+    slice token = ds~load_msg_addr();
+    int deposits = ds~load_uint(120);
+    int borrowed = ds~load_uint(120);
+    int insurance = ds~load_uint(120);
+
+    cell loans_cell = ds~load_ref();
+    cell loans = loans_cell.begin_parse().preload_dict();
+
+    cell ref2 = ds~load_ref();
+    slice rs2 = ref2.begin_parse();
+    slice registry = rs2~load_msg_addr();
+    slice oracle = rs2~load_msg_addr();
+    int btc_price = rs2~load_uint(64);
+    int price_ts = rs2~load_uint(32);
+
+    return (admin, token, deposits, borrowed, insurance, loans, registry, oracle, btc_price, price_ts);
 }
 
 () save_data(slice admin, slice token, int deposits, int borrowed, int insurance,
@@ -50,11 +55,13 @@ const SCORE_MULTIPLIER = 20;
         .store_uint(deposits, 120)
         .store_uint(borrowed, 120)
         .store_uint(insurance, 120)
-        .store_dict(loans)
-        .store_slice(registry)
-        .store_slice(oracle)
-        .store_uint(btc_price, 64)
-        .store_uint(price_ts, 32)
+        .store_ref(begin_cell().store_dict(loans).end_cell())
+        .store_ref(begin_cell()
+            .store_slice(registry)
+            .store_slice(oracle)
+            .store_uint(btc_price, 64)
+            .store_uint(price_ts, 32)
+            .end_cell())
         .end_cell());
 }
 

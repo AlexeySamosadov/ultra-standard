@@ -106,7 +106,7 @@ int is_signer(cell signers, slice addr) inline {
 }
 
 ;; Verify MPC signature (simplified - in production use proper Ed25519 multi-sig)
-;; Format: signatures_count:8 | [pubkey:256 | signature:512]...
+;; Format: signatures_count:8 | ref(pubkey:256 | signature:512)...
 int verify_mpc_signatures(cell signers, int threshold, slice signature_data, int message_hash) inline {
     int valid_sigs = 0;
     cell seen_signers = new_dict();
@@ -114,8 +114,11 @@ int verify_mpc_signatures(cell signers, int threshold, slice signature_data, int
     int sig_count = signature_data~load_uint(8);
 
     repeat (sig_count) {
-        int pubkey = signature_data~load_uint(256);
-        slice sig = signature_data~load_bits(512);
+        ;; Each signature is in a separate ref to avoid cell overflow
+        cell sig_cell = signature_data~load_ref();
+        slice sig_slice = sig_cell.begin_parse();
+        int pubkey = sig_slice~load_uint(256);
+        slice sig = sig_slice~load_bits(512);
 
         ;; Check signer is in federation
         (_, int is_fed) = signers.udict_get?(256, pubkey);

@@ -3,15 +3,20 @@
   "version": "1.0.0",
   "scripts": {
     "build": "npx blueprint build",
-    "test": "npx blueprint test",
+    "test": "jest --runInBand",
     "deploy": "npx blueprint run"
   },
   "devDependencies": {
     "@ton/blueprint": "^0.22.0",
-    "@ton/core": "^0.59.0",
+    "@ton/core": "^0.61.0",
     "@ton/crypto": "^3.3.0",
+    "@ton/sandbox": "^0.41.0",
+    "@ton/test-utils": "^0.12.0",
     "@ton/ton": "^15.1.0",
-    "typescript": "^5.0.0",
-    "ts-node": "^10.9.0"
+    "@types/jest": "^30.0.0",
+    "jest": "^30.2.0",
+    "ts-jest": "^29.4.6",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.0.0"
   }
 }
